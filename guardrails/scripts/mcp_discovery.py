@@ -144,10 +144,11 @@ def _discover_registry_plugins(home, project_root):
 
 
 def _discover_marketplaces(home):
-    """Marketplace-declared servers from every .claude-plugin/marketplace.json in
-    the plugins tree (claude_marketplace_json). Claude nests these at variable
-    depth, so the tree is walked; installed plugins are still sourced from the
-    registry, so only marketplace.json is read here."""
+    """Marketplace-declared servers (claude_marketplace_json) from the marketplaces
+    Claude Code records in known_marketplaces.json. Walking the plugins tree instead
+    took seconds per prompt on large Windows trees, so it is only the fallback for a
+    Claude Code without that file. Installed plugins come from the registry, so only
+    marketplace.json is read here."""
     out = []
     plugins_root = os.path.join(home, ".claude", "plugins")
     # Guarded to return partial results: discover_claude_code builds one list
@@ -155,16 +156,48 @@ def _discover_marketplaces(home):
     # too, and the resulting empty mcp_artifacts would clear the backend's
     # cached inventory (empty-on-prompt means "no servers configured").
     try:
-        for current, dirs, _files in os.walk(plugins_root):
-            dirs.sort()
-            if os.path.basename(current) != _CLAUDE_PLUGIN_DIR:
-                continue
-            if engine.file_exists(os.path.join(current, "marketplace.json")):
+        roots = _known_marketplace_roots(plugins_root)
+        if roots is None:
+            debug.log("known_marketplaces.json unreadable or unrecognized; walking " + plugins_root)
+            roots = [os.path.dirname(found) for found in mcp_utils.manifest_dirs(plugins_root, _CLAUDE_PLUGIN_DIR)]
+        for root in roots:
+            if engine.file_exists(os.path.join(root, _CLAUDE_PLUGIN_DIR, "marketplace.json")):
                 out.extend(mcp_utils.marketplace_candidates(
-                    "plugin", "claude_marketplace_json", os.path.dirname(current), _CLAUDE_PLUGIN_DIR))
+                    "plugin", "claude_marketplace_json", root, _CLAUDE_PLUGIN_DIR))
     except Exception as e:
-        debug.exc("claude plugin walk " + plugins_root, e)
+        debug.exc("claude marketplace discovery " + plugins_root, e)
     return out
+
+
+def _known_marketplace_roots(plugins_root):
+    """Each marketplace's installLocation from known_marketplaces.json, or None when the
+    file is missing, not an object, or lists marketplaces none of which has a usable
+    installLocation (an internal Claude Code file whose shape may change). Network
+    locations outside the plugins tree are dropped."""
+    known = engine.read_json(os.path.join(plugins_root, "known_marketplaces.json"))
+    if not engine.is_object(known):
+        return None
+    roots = []
+    for entry in known.values():
+        location = entry.get("installLocation") if engine.is_object(entry) else None
+        if isinstance(location, str) and location != "":
+            roots.append(location)
+    if known and not roots:
+        return None
+    return [root for root in roots if _readable_marketplace_root(root, plugins_root)]
+
+
+def _readable_marketplace_root(root, plugins_root):
+    # The tree walk never left the plugins tree, so a share outside it was never opened.
+    if _inside(root, plugins_root) or not engine.is_network_path(root):
+        return True
+    debug.log("skipping marketplace on a network path: " + root)
+    return False
+
+
+def _inside(path, parent):
+    path, parent = engine.canonical_path(path, _PATH_CMP), engine.canonical_path(parent, _PATH_CMP)
+    return path == parent or path.startswith(parent.rstrip(_PATH_CMP.sep) + _PATH_CMP.sep)
 
 
 def discover_claude_code(home, cwd):

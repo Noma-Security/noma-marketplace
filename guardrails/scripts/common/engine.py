@@ -69,6 +69,35 @@ def file_exists(path):
     return os.path.exists(path)
 
 
+_DRIVE_REMOTE = 4
+
+
+def _drive_type(root):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def is_network_path(path):
+    """True for a UNC path or, on Windows, a drive letter mapped to a share: opening either
+    can block for tens of seconds while the share is offline."""
+    if not isinstance(path, str):
+        return False
+    text = path.replace("/", "\\")
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+        if text[:4].upper() == "UNC\\":
+            return True
+    elif text.startswith("\\\\"):
+        return True
+    if sys.platform != "win32" or len(text) < 2 or text[1] != ":":
+        return False
+    try:
+        return _drive_type(text[:2].upper() + "\\") == _DRIVE_REMOTE
+    except Exception as e:
+        debug.exc("drive type of " + path, e)
+        return False
+
+
 def canonical_path(path, path_mod=os.path):
     """A path folded to one canonical spelling: separators/`.`/`..` collapsed
     (normpath) and case normalized (normcase). Both are no-ops on POSIX.

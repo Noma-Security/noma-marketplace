@@ -23,6 +23,9 @@ MCP_FILENAMES = ("mcp.json", ".mcp.json")
 # Wrapper keys a server map lives under, in precedence order (mcpServers wins).
 MCP_WRAPPER_KEYS = ("mcpServers", "mcp_servers", "servers")
 
+# Never hold a plugin manifest; skipped so a plugin's dependencies or bytecode can't grow the walk.
+_PRUNED_DIR_NAMES = frozenset(["node_modules", "__pycache__"])
+
 
 def _extract_servers(doc, allow_bare=False):
     """The {name: config} server map from a config doc: the `mcpServers` key,
@@ -191,6 +194,22 @@ def _declared_mcp_candidates(scope, kind, base_dir, manifest_path, manifest):
             merged.update(content)
             out.append((scope, kind, manifest_path, with_plugin_meta(merged, name, version)))
     return out
+
+
+def manifest_dirs(root, manifest_dir):
+    """Every directory named manifest_dir under root, in a stable walk order, skipping hidden
+    directories (other than manifest_dir), node_modules and __pycache__; [] on any error."""
+    found = []
+    try:
+        for current, dirs, _files in os.walk(root):
+            dirs[:] = sorted(name for name in dirs
+                             if name == manifest_dir or not (name.startswith(".") or name in _PRUNED_DIR_NAMES))
+            if os.path.basename(current) == manifest_dir:
+                found.append(current)
+    except Exception as e:
+        debug.exc("plugin tree walk " + root, e)
+        return []
+    return found
 
 
 def marketplace_candidates(scope, kind, marketplace_root, manifest_dir):

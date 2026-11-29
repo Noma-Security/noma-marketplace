@@ -51,10 +51,7 @@ def _discover_plugins(home):
     # and the resulting empty mcp_artifacts would clear the backend's cached
     # inventory (empty-on-prompt means "no servers configured").
     try:
-        for current, dirs, _files in os.walk(plugins_root):
-            dirs.sort()
-            if os.path.basename(current) != _CURSOR_PLUGIN_DIR:
-                continue
+        for current in mcp_utils.manifest_dirs(plugins_root, _CURSOR_PLUGIN_DIR):
             holder = os.path.dirname(current)
             if engine.file_exists(os.path.join(current, "plugin.json")):
                 out.extend(mcp_utils.plugin_candidates(
