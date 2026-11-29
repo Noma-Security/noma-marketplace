@@ -33,6 +33,8 @@ ASK verdicts on shell commands and MCP tool calls are answered with Cursor's `pe
 | `NOMA_DRYRUN` | — | print the payload instead of sending (testing) |
 | `NOMA_DEBUG` | — | trace to `~/.noma/cursor-guardrails-debug.log` (diagnostics only, never secrets) |
 
+When the Cursor IDE is set to send a model's requests to a custom base URL (the Azure base URL, or the OpenAI key's base-URL override), each prompt event carries it (`llm_base_url`). Noma applies it to the conversation's other events too. This needs an AI-DR release that supports it; an older one ignores the field on every event. Nothing is sent when no base URL is set (Cursor's own models, Bedrock, or a provider key on its built-in endpoint), when your admin has turned own keys off, or from `cursor-agent`, which has no base-URL setting. The lookup is best-effort: the hook opens the IDE's `state.vscdb` read-only, and a prompt whose lookup fails or takes longer than half a second (a missing, locked, unreadable or slow database) is sent without the URL. It uses only those switches and URLs; API keys stored beside them are never sent or logged. Only the host and port are sent (`gw.example.com:8443`): the scheme, credentials, path, query string, fragment and the scheme's default port are dropped, and secret-looking parts of the host are masked.
+
 ### Storing the API key in the OS credential store
 
 If `NOMA_API_KEY` is not set in the environment Cursor runs with, the hook looks it up in your operating system's built-in credential store. The key is encrypted at rest by the OS and bound to your user account.
