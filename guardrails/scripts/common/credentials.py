@@ -25,6 +25,7 @@ import subprocess
 import sys
 from urllib.parse import urlparse
 
+from . import cert_der
 from . import debug
 from . import endpoint_token
 from . import installed_config
@@ -190,6 +191,34 @@ def _from_store(service):
 
 # --- MDM discovery ingestion certificate --------------------------------------
 
+_MDM_ENTRY_EXACT_RE = re.compile("^(" + MDM_KEY_SCHEME + "|" + MDM_BROKER_KEY_SCHEME + "):(" +
+                                  _BROKER_KEY_CHARSET + r"+)\Z")
+
+
+def _newest_cert_entries(ders):
+    """"scheme=value" lines from the newest Noma certificate among ders (latest notBefore, then
+    latest notAfter) that carries at least one entry; "" when none does. A malformed certificate
+    is skipped."""
+    candidates = []
+    for der in ders:
+        try:
+            cert = cert_der.parse_cert(der)
+        except ValueError as e:
+            debug.exc("certificate parse", e)
+            continue
+        if cert.common_name != MDM_CERT_CN:
+            continue
+        matches = [_MDM_ENTRY_EXACT_RE.match(uri) for uri in cert.uris]
+        lines = [match.group(1) + "=" + match.group(2) for match in matches if match]
+        if lines:
+            candidates.append(((cert.not_before, cert.not_after), lines))
+    if not candidates:
+        return ""
+    if len(candidates) > 1:
+        debug.log("found " + str(len(candidates)) + " MDM ingestion certificates; using the newest")
+    return "\n".join(max(candidates, key=lambda candidate: candidate[0])[1])
+
+
 _MACOS_CERT_SH = """noma_cert_keys() {
   [ -f "$1" ] || return 0
   /usr/bin/security find-certificate -c '%s' -p "$1" 2>/dev/null \\
@@ -209,7 +238,18 @@ def _macos_cert_keys():
     return _run(["/bin/sh", "-c", _MACOS_CERT_SH])
 
 
-_WINDOWS_CERT_PS = """$NomaKeys = @()
+_CERT_STORE_PROV_SYSTEM_W = 10
+_CERT_SYSTEM_STORE_CURRENT_USER = 0x10000
+_CERT_SYSTEM_STORE_LOCAL_MACHINE = 0x20000
+_CERT_STORE_OPEN_EXISTING_FLAG = 0x4000
+_CERT_STORE_READONLY_FLAG = 0x8000
+_X509_ASN_ENCODING = 0x1
+_ERROR_FILE_NOT_FOUND = 2
+_WINDOWS_STORE_LOCATIONS = (("LocalMachine", _CERT_SYSTEM_STORE_LOCAL_MACHINE),
+                            ("CurrentUser", _CERT_SYSTEM_STORE_CURRENT_USER))
+
+_WINDOWS_CERT_PS = """$NomaBest = $null
+$NomaBestKeys = @()
 foreach ($nomaLocation in @('LocalMachine', 'CurrentUser')) {
 foreach ($nomaStoreName in @('Root', 'My')) {
     $nomaStore = [System.Security.Cryptography.X509Certificates.X509Store]::new($nomaStoreName, [System.Security.Cryptography.X509Certificates.StoreLocation]::$nomaLocation)
@@ -220,19 +260,24 @@ foreach ($nomaStoreName in @('Root', 'My')) {
             if ($nomaCert.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne "%s") { continue }
             $nomaSan = $nomaCert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' } | Select-Object -First 1
             if (-not $nomaSan) { continue }
+            $nomaKeys = @()
             foreach ($nomaMatch in [regex]::Matches($nomaSan.Format($true), '%s')) {
-                $NomaKeys += ($nomaMatch.Groups[1].Value + '=' + $nomaMatch.Groups[2].Value)
+                $nomaKeys += ($nomaMatch.Groups[1].Value + '=' + $nomaMatch.Groups[2].Value)
             }
-            if ($NomaKeys.Count -gt 0) { break }
+            if ($nomaKeys.Count -eq 0) { continue }
+            if ($null -eq $NomaBest -or $nomaCert.NotBefore -gt $NomaBest.NotBefore -or
+                ($nomaCert.NotBefore -eq $NomaBest.NotBefore -and $nomaCert.NotAfter -gt $NomaBest.NotAfter)) {
+                $NomaBest = $nomaCert
+                $NomaBestKeys = $nomaKeys
+            }
         }
     } finally {
         $nomaStore.Close()
     }
-    if ($NomaKeys.Count -gt 0) { break }
 }
-if ($NomaKeys.Count -gt 0) { break }
+if ($NomaBestKeys.Count -gt 0) { break }
 }
-if ($NomaKeys.Count -gt 0) { Write-Output $NomaKeys }""" % (MDM_CERT_CN, _MDM_ENTRY_RE)
+if ($NomaBestKeys.Count -gt 0) { Write-Output $NomaBestKeys }""" % (MDM_CERT_CN, _MDM_ENTRY_RE)
 
 
 def _windows_powershell():
@@ -248,7 +293,76 @@ def _windows_powershell():
 
 
 def _windows_cert_keys():
-    """"scheme=value" lines for the entries on the deployed cert (LocalMachine, then CurrentUser); "" if absent."""
+    """"scheme=value" lines from the newest deployed cert in the LocalMachine Root and My stores, or in
+    CurrentUser's only when LocalMachine has none (dev's PowerShell order), read in process; PowerShell
+    when that read fails or yields no key (including when the Noma cert cannot be parsed)."""
+    try:
+        for location_name, location in _WINDOWS_STORE_LOCATIONS:
+            entries = _newest_cert_entries(
+                [der for store in ("ROOT", "MY") for der in _windows_store_ders(location, store)])
+            if entries:
+                debug.log("MDM ingestion certificate found in the " + location_name + " stores")
+                return entries
+        debug.log("no MDM ingestion certificate in process; asking PowerShell")
+    except Exception as e:
+        debug.exc("in-process certificate store read; asking PowerShell", e)
+    return _windows_powershell_cert_keys()
+
+
+def _windows_store_ders(location, store_name):
+    """DER bytes of every X.509 certificate in one system store (crypt32, the API under .NET's X509Store).
+    A store that does not exist is empty; any other open failure raises OSError."""
+    import ctypes
+    from ctypes import wintypes
+
+    class CERT_CONTEXT(ctypes.Structure):
+        _fields_ = [
+            ("dwCertEncodingType", wintypes.DWORD),
+            ("pbCertEncoded", ctypes.POINTER(ctypes.c_ubyte)),
+            ("cbCertEncoded", wintypes.DWORD),
+            ("pCertInfo", ctypes.c_void_p),
+            ("hCertStore", ctypes.c_void_p),
+        ]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    open_store = crypt32.CertOpenStore
+    open_store.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.LPCWSTR]
+    open_store.restype = ctypes.c_void_p
+    enum_certs = crypt32.CertEnumCertificatesInStore
+    enum_certs.argtypes = [ctypes.c_void_p, ctypes.POINTER(CERT_CONTEXT)]
+    enum_certs.restype = ctypes.POINTER(CERT_CONTEXT)
+    free_cert = crypt32.CertFreeCertificateContext
+    free_cert.argtypes = [ctypes.POINTER(CERT_CONTEXT)]
+    free_cert.restype = wintypes.BOOL
+    close_store = crypt32.CertCloseStore
+    close_store.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    close_store.restype = wintypes.BOOL
+
+    store = open_store(_CERT_STORE_PROV_SYSTEM_W, 0, None,
+                       location | _CERT_STORE_OPEN_EXISTING_FLAG | _CERT_STORE_READONLY_FLAG, store_name)
+    if not store:
+        error = ctypes.get_last_error()
+        if error == _ERROR_FILE_NOT_FOUND:
+            return []
+        raise OSError(error, "CertOpenStore " + store_name + " failed")
+    ders, context = [], None
+    try:
+        context = enum_certs(store, None)
+        while context:
+            cert = context.contents
+            if cert.dwCertEncodingType & _X509_ASN_ENCODING:
+                ders.append(ctypes.string_at(cert.pbCertEncoded, cert.cbCertEncoded))
+            # Passing the previous context back frees it; a NULL return ends the walk.
+            context = enum_certs(store, context)
+    finally:
+        if context:
+            free_cert(context)
+        close_store(store, 0)
+    return ders
+
+
+def _windows_powershell_cert_keys():
+    """"scheme=value" lines from the newest deployed cert, via Windows PowerShell; "" if absent."""
     powershell = _windows_powershell()
     if not powershell:
         debug.log("Windows PowerShell not found; no keys from the certificate store")
