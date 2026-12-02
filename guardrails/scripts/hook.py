@@ -18,6 +18,7 @@ common package carries the same constraint; see common/).
 
 import json
 import os
+import re
 import sys
 
 try:
@@ -32,7 +33,7 @@ from mcp_discovery import discover_claude_code
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.4"
+HOOK_VERSION = "2.10.5"
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
 DEBUG_LOG_FILENAME = "claude-code-guardrails-debug.log"
@@ -52,6 +53,16 @@ LLM_BASE_URL_VARS = (
     ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_BASE_URL"),
 )
 ENV_TRUTHY = ("1", "true", "yes", "on")
+
+# A record longer than a window hides the older replies, so a miss widens the read once.
+MODEL_TAIL_WINDOWS = (256 * 1024, 4 * 1024 * 1024)
+# Claude Code writes its own notices (errors, interrupts) as assistant records with this model.
+SYNTHETIC_MODEL = "<synthetic>"
+# Transcript records naming a model, and the key of the object holding it.
+MODEL_HOLDERS = {"assistant": "message", "api-request": "params"}
+AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# Claude Code's subagent meta file is about 300 bytes.
+SUBAGENT_META_MAX_BYTES = 64 * 1024
 
 
 def account_email():
@@ -103,6 +114,88 @@ def enrich(payload):
     return engine.enrich_identity(payload, account_email() or credentials.current_user())
 
 
+def transcript_file(event):
+    """The transcript of the agent the event fired in: the session's transcript_path, or inside a
+    subagent (agent_id set) its own <transcript without .jsonl>/subagents/agent-<agent_id>.jsonl."""
+    path = event.get("transcript_path")
+    agent_id = event.get("agent_id")
+    if not isinstance(path, str) or path == "":
+        return ""
+    if not agent_id:
+        return path
+    if not isinstance(agent_id, str) or not AGENT_ID.match(agent_id):
+        return ""
+    return os.path.join(os.path.splitext(path)[0], "subagents", "agent-" + agent_id + ".jsonl")
+
+
+def _tail(path, limit):
+    """Whole JSONL records from the end of the file, at most limit bytes, and whether that is the whole file.
+    One byte before the window is read to tell a record boundary from a cut record."""
+    with open(path, "rb") as f:
+        start = max(f.seek(0, os.SEEK_END) - limit - 1, 0)
+        f.seek(start)
+        raw = f.read()
+    if start > 0:
+        raw = raw[1:] if raw[:1] == b"\n" else raw.split(b"\n", 1)[-1]
+    return raw, start == 0
+
+
+def _newest_model(raw):
+    """The model of the newest reply (assistant message.model) or model call (api-request params.model,
+    written before the call, so it covers a subagent's first tool call; Claude Code 2.1.308+)."""
+    for line in reversed(raw.split(b"\n")):
+        if b'"assistant"' not in line and b'"api-request"' not in line:
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        entry_type = entry.get("type") if engine.is_object(entry) else None
+        holder = entry.get(MODEL_HOLDERS[entry_type]) if isinstance(entry_type, str) and entry_type in MODEL_HOLDERS else None
+        model = holder.get("model") if engine.is_object(holder) else None
+        if isinstance(model, str) and model != "" and model != SYNTHETIC_MODEL:
+            return model
+    return ""
+
+
+def transcript_model(event):
+    """The model of the agent's newest model call in its transcript, or "". Only each record's model key is
+    read, never its content."""
+    path = transcript_file(event)
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        for limit in MODEL_TAIL_WINDOWS:
+            raw, whole = _tail(path, limit)
+            model = _newest_model(raw)
+            if model or whole:
+                return model
+    except Exception as e:
+        debug.exc("transcript read " + str(path), e)
+    return ""
+
+
+def subagent_meta_model(event):
+    """The model in the subagent's <transcript>/subagents/agent-<agent_id>.meta.json (Claude Code 2.1.330+), or "".
+    Older versions leave it out or write the requested alias (`haiku`, `inherit`) instead of a model id."""
+    path = transcript_file(event)
+    if not event.get("agent_id") or not path.endswith(".jsonl"):
+        return ""
+    meta = engine.read_json(path[: -len(".jsonl")] + ".meta.json", SUBAGENT_META_MAX_BYTES)
+    model = meta.get("model") if engine.is_object(meta) else None
+    # ponytail: an alias has no "-" and a model id does; a known-alias list if a model id ever lacks one.
+    return model if isinstance(model, str) and "-" in model else ""
+
+
+def event_model(event):
+    """The model to add to the event, or "". Noma keeps a session's current model from SessionStart (`model`)
+    and PostModelSwitch (`to_model`), so main-agent events send none. Every subagent event sends the
+    subagent's own: from its meta file, else from its transcript."""
+    if event.get("agent_id"):
+        return subagent_meta_model(event) or transcript_model(event)
+    return ""
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -129,6 +222,10 @@ def main():
     if event is not None and event.get("cursor_version"):
         debug.log("event " + str(event.get("hook_event_name")) + " from Cursor; skipped")
         return 0
+
+    model = event_model(event) if event is not None else ""
+    if model:
+        event["model"] = model
 
     if (event is not None and event.get("hook_event_name") == "InstructionsLoaded"
             and event.get("file_content") is None):

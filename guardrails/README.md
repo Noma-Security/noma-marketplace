@@ -16,6 +16,7 @@ With coding-agent hooks enabled, Noma acts as a security gatekeeper for the foll
 - **File reads**: Protects sensitive local data (e.g., `.env` files, SSH keys) from being indexed or sent to the LLM
 - **User prompt submission**: Scans and filters sensitive data, PCI, PII, PHI before it leaves your local environment
 - **Slash commands and instruction files**: Records each typed slash command as it expands, and the contents of every instruction file Claude Code loads into context (`CLAUDE.md`, `.claude/rules/*.md`, and files they `@`-import), sending the file content to Noma (when Claude Code does not include the content, the hook reads the first 256 KiB of the file itself). These are recorded for analysis only: they are not scanned, never blocked, and do not appear on the session page
+- **Agent model**: `SessionStart` sends the session's model and `PostModelSwitch` the new one (`to_model`); Noma tags the session's other events with it. Every subagent event carries the subagent's own model, read from Claude Code's `subagents/agent-<id>.meta.json` (v2.1.330+), else from the end of its transcript (only the `model` key); nothing is stored on the machine. `SessionStart` and `PostModelSwitch` run in the background, so a slow Noma never holds up a session start or a model switch
 - **Model base URL**: When Claude Code is configured with a custom base URL, every event carries it (`llm_base_url`): the `ANTHROPIC_*_BASE_URL` environment variable of the provider the `CLAUDE_CODE_USE_*` flags select. Nothing is sent when no base URL is set. Only the host and port are sent (`gw.example.com:8443`): the scheme, credentials, path, query string, fragment and the scheme's default port are dropped, and secret-looking parts of the host are masked
 
 ### ASK Confirmation
@@ -30,7 +31,7 @@ A BLOCK policy on `PostToolUse` also replaces the string values of the tool resu
 
 ## Prerequisites
 
-- **Claude Code v2.1.139+**: the hooks use the exec-form `args` field added in v2.1.139. ASK is best-effort before v2.1.211; reliable ASK prompting in auto mode requires v2.1.211+. `PostToolUse` masking and block result replacement require v2.1.121+ (`updatedToolOutput`); older versions ignore the rewrite
+- **Claude Code v2.1.251+**: the hooks register `PostModelSwitch`, added in v2.1.251, and use the exec-form `args` field added in v2.1.139. ASK is best-effort before v2.1.211; reliable ASK prompting in auto mode requires v2.1.211+. `PostToolUse` masking and block result replacement require v2.1.121+ (`updatedToolOutput`); older versions ignore the rewrite
 - **Noma API Key**: Request an API Key for this plugin from your Noma Technical Account manager (Note: This is not an API Key that you create within the Noma Console)
 - **Supported OS**: macOS, Linux, or Windows — one plugin, identical behavior on all three
 - **[`uv`](https://docs.astral.sh/uv/)**: the hooks run via `uv` (Astral's Python runner), which supplies the Python the hook needs — no system `python3` or `pip` packages required. `uv` must be on the `PATH` of the environment that launches the hooks
