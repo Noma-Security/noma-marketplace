@@ -74,6 +74,8 @@ copilot plugin install guardrails@noma
 
 In interactive Copilot CLI 1.0.78+, Noma can request native confirmation before a tool runs and display the policy evidence. Copilot can also block or mask prompts and tool calls, and mask tool results; a threat on a tool result replaces it with a block notice because the event has no deny channel. Response (`agentStop`) verdicts block by asking Copilot to continue with the detection reason. ASK is not supported in headless or cloud-agent sessions.
 
+The same hooks run for Copilot chat in VS Code 1.134+ on the Copilot harness (the default since VS Code 1.143), which loads plugins installed with the Copilot CLI.
+
 → [Full GitHub Copilot setup, configuration, and troubleshooting](copilot-guardrails/README.md)
 
 ### Kiro

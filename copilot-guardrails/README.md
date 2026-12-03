@@ -17,7 +17,7 @@ For more details, visit [noma.security](https://noma.security).
 
 ## Prerequisites
 
-- GitHub Copilot CLI ≥ 1.0.78 with plugin hooks
+- GitHub Copilot CLI ≥ 1.0.78 with plugin hooks, or Copilot chat in VS Code ≥ 1.134 on the Copilot harness (the default for new sessions since VS Code 1.143)
 - A Noma API key from your Noma Technical Account Manager
 - macOS, Linux, or Windows
 - [`uv`](https://docs.astral.sh/uv/) on the `PATH` of the environment that launches Copilot
@@ -33,7 +33,7 @@ copilot plugin install guardrails@noma
 
 Restart Copilot after installing.
 
-Supported surface: the GitHub Copilot CLI. VS Code Copilot is not supported by this release.
+Supported surfaces: the GitHub Copilot CLI, and Copilot chat in VS Code 1.134 or later on the Copilot harness, which runs the same hooks as the CLI. VS Code also loads plugins installed with the Copilot CLI. VS Code's Local harness (older VS Code, or the `ChatTemporaryDefaultToLocalHarness` policy) is not supported: it sends a different hook payload.
 
 ## Configuration
 
