@@ -7,13 +7,14 @@ empty content and emits the rest. Stdlib only.
 """
 
 import codecs
+import enum
 import json
 import os
 import socket
 import stat
 import sys
 
-from . import debug
+from . import debug, redaction
 
 
 def is_object(v):
@@ -172,6 +173,25 @@ def enrich_identity(payload, username):
     debug.log("enriched hostname=" + ("yes" if hostname else "no") +
               " username=" + ("yes" if username else "no"))
     return payload
+
+
+class NoLlmBaseUrl(enum.Enum):
+    """Sent as llm_base_url when there is no URL to send. The backend cleans the value as a host:
+    a lower-case word without spaces is stored and shown as it is, and an empty value stores nothing."""
+    DEFAULT = "default"  # none configured: the agent calls its own default endpoint
+    NOT_RESOLVED = ""  # one may be configured, but it could not be read or cleaned
+
+
+def add_llm_base_url(event, resolve):
+    """Add llm_base_url to the event: the host of the URL resolve() returns, or the NoLlmBaseUrl
+    value it returns (NOT_RESOLVED also when resolve() or the cleaning fails)."""
+    try:
+        url = resolve()
+        sent = url.value if isinstance(url, NoLlmBaseUrl) else redaction.clean_url(url)
+    except Exception as e:
+        debug.exc("llm base url", e)
+        sent = ""
+    event["llm_base_url"] = sent or NoLlmBaseUrl.NOT_RESOLVED.value
 
 
 def resolve_username(sources):

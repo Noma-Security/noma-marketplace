@@ -20,18 +20,20 @@ except ImportError:  # Python < 3.11: the top-level line scan below is the fallb
     tomllib = None
 
 try:
-    from common import installed_config, credentials, debug, engine, redaction, transport
+    from common import installed_config, credentials, debug, engine, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, redaction, transport
+    from common import installed_config, credentials, debug, engine, transport
 
 from codex_mcp_discovery import (
     CODEX_CONFIG_FILENAME, _codex_home, _read_doc, _system_config_path, collect_codex_artifacts,
 )
 
+NoLlmBaseUrl = engine.NoLlmBaseUrl
+
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.3"
+HOOK_VERSION = "2.8.4"
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
 DEBUG_LOG_FILENAME = "codex-guardrails-debug.log"
@@ -231,22 +233,30 @@ def _machine_config_paths():
 
 
 def llm_base_url(event):
-    """Base URL configured for this Codex session, or "" when none is set and Codex
-    calls its provider's built-in endpoint.
+    """Base URL configured for this Codex session, NoLlmBaseUrl.DEFAULT when none is set and
+    Codex calls its provider's built-in endpoint, or NoLlmBaseUrl.NOT_RESOLVED when that cannot
+    be told: a config file is there but could not be read or parsed, or the session's provider
+    is defined nowhere this hook reads.
 
     Codex ignores the OPENAI_BASE_URL environment variable; the provider comes from its
     config layers and the URL from that provider's definition. Later layers win:
     system config, user config, managed config; requirements.toml pins over all of them
     (_machine_config_paths has the Windows locations).
-    The files are parsed with tomllib, so Python < 3.11 reports no configured URL.
+    A project's .codex/config.toml is not read: Codex ignores these keys there (openai/codex#20098).
+    The files are parsed with tomllib, so on Python < 3.11 any existing config file gives NOT_RESOLVED.
     ponytail: --profile files, -c overrides and the macOS MDM config payload are not read;
     session_meta still names the provider they select."""
     home = os.environ.get("HOME") or os.path.expanduser("~")
     codex_home = _codex_home(home)
     system_config, managed_config, requirements_path = _machine_config_paths()
+    docs = [_read_doc(path) for path in (
+        system_config, os.path.join(codex_home, CODEX_CONFIG_FILENAME), managed_config, requirements_path)]
+    if not all(ok for _, ok in docs):
+        return NoLlmBaseUrl.NOT_RESOLVED
+    layers = [doc or {} for doc, _ in docs]
+    requirements = layers.pop()
     config, providers = {}, {}
-    for path in (system_config, os.path.join(codex_home, CODEX_CONFIG_FILENAME), managed_config):
-        layer = _read_doc(path)[0] or {}
+    for layer in layers:
         if engine.is_object(layer.get("model_providers")):
             for name, definition in layer["model_providers"].items():
                 # Codex merges a provider's table across layers; requirements replace it.
@@ -254,7 +264,6 @@ def llm_base_url(event):
                     definition = dict(providers[name], **definition)
                 providers[name] = definition
         config.update(layer)
-    requirements = _read_doc(requirements_path)[0] or {}
     if engine.is_object(requirements.get("model_providers")):
         providers.update(requirements["model_providers"])
 
@@ -263,25 +272,14 @@ def llm_base_url(event):
         if not provider and isinstance(candidate, str):
             provider = candidate
     if provider == OPENAI_PROVIDER:
-        return config.get("openai_base_url") or ""
+        return config.get("openai_base_url") or NoLlmBaseUrl.DEFAULT
     if provider in OSS_PROVIDERS:
         # Built in: Codex ignores a config entry with this id and takes the URL from the env.
-        return os.environ.get("CODEX_OSS_BASE_URL") or ""
+        return os.environ.get("CODEX_OSS_BASE_URL") or NoLlmBaseUrl.DEFAULT
     definition = providers.get(provider)
-    url = definition.get("base_url") if engine.is_object(definition) else None
-    return url or ""
-
-
-def add_llm_base_url(event):
-    """Add llm_base_url to the event, best-effort: an unset URL is omitted and a
-    failure adds nothing."""
-    try:
-        url = redaction.clean_url(llm_base_url(event))
-    except Exception as e:
-        debug.exc("llm base url", e)
-        return
-    if url:
-        event["llm_base_url"] = url
+    if not engine.is_object(definition):
+        return NoLlmBaseUrl.NOT_RESOLVED
+    return definition.get("base_url") or NoLlmBaseUrl.DEFAULT
 
 
 def _event_cwd(event):
@@ -333,7 +331,7 @@ def main():
     if event.get("hook_event_name") == "UserPromptSubmit":
         # Prompt only: resolving it parses the Codex config, and the backend keeps it for
         # the session's other events.
-        add_llm_base_url(event)
+        engine.add_llm_base_url(event, lambda: llm_base_url(event))
         debug.log("event UserPromptSubmit; building MCP inventory")
         event = add_mcp_artifacts(event)
 

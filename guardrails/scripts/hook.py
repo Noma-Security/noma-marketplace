@@ -29,11 +29,13 @@ except ImportError:
 
 from mcp_discovery import discover_claude_code
 
+NoLlmBaseUrl = engine.NoLlmBaseUrl
+
 # Noma-specific config, passed into the generic common/ package so it stays
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.5"
+HOOK_VERSION = "2.10.6"
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
 DEBUG_LOG_FILENAME = "claude-code-guardrails-debug.log"
@@ -53,6 +55,8 @@ LLM_BASE_URL_VARS = (
     ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_BASE_URL"),
 )
 ENV_TRUTHY = ("1", "true", "yes", "on")
+# Anthropic's own API host. The Claude desktop app sets ANTHROPIC_BASE_URL to it, so it is the default endpoint.
+DEFAULT_LLM_HOST = "api.anthropic.com"
 
 # A record longer than a window hides the older replies, so a miss widens the read once.
 MODEL_TAIL_WINDOWS = (256 * 1024, 4 * 1024 * 1024)
@@ -80,8 +84,8 @@ def account_email():
 
 
 def llm_base_url(env=None):
-    """Base URL Claude Code is configured to call, or "" when none is set and it calls
-    its provider's default host.
+    """Base URL Claude Code is configured to call, or NoLlmBaseUrl.DEFAULT when none is set
+    (or Anthropic's own host is) and it calls its provider's default host.
 
     Read from the environment on every event: the settings `env` block lands there and
     an edit applies mid-session."""
@@ -91,19 +95,10 @@ def llm_base_url(env=None):
         if (env.get(flag) or "").strip().lower() in ENV_TRUTHY:
             url_var = var
             break
-    return env.get(url_var) or ""
-
-
-def add_llm_base_url(event):
-    """Add llm_base_url to the event, best-effort: an unset URL is omitted and a
-    failure adds nothing."""
-    try:
-        url = redaction.clean_url(llm_base_url())
-    except Exception as e:
-        debug.exc("llm base url", e)
-        return
-    if url:
-        event["llm_base_url"] = url
+    url = env.get(url_var)
+    if not url or redaction.clean_url(url) == DEFAULT_LLM_HOST:
+        return NoLlmBaseUrl.DEFAULT
+    return url
 
 
 def enrich(payload):
@@ -213,7 +208,7 @@ def main():
         if isinstance(parsed, dict):
             event = parsed
             event["hook_version"] = HOOK_VERSION
-            add_llm_base_url(event)
+            engine.add_llm_base_url(event, llm_base_url)
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         event = None

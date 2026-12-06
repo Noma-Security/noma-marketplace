@@ -24,19 +24,21 @@ import sys
 import threading
 
 try:
-    from common import installed_config, engine, credentials, transport, debug, redaction
+    from common import installed_config, engine, credentials, transport, debug
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, engine, credentials, transport, debug, redaction
+    from common import installed_config, engine, credentials, transport, debug
 
 from cursor_mcp_discovery import discover_cursor
+
+NoLlmBaseUrl = engine.NoLlmBaseUrl
 
 # Noma-specific config, passed into the generic common/ package so it stays
 # agent-agnostic. Same credential-store service as the Claude Code plugin, so
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.7.7"
+HOOK_VERSION = "1.7.8"
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
 DEBUG_LOG_FILENAME = "cursor-guardrails-debug.log"
@@ -66,27 +68,28 @@ def ide_state_db(home):
 
 
 def _ide_items(path, keys):
-    """_read_ide_items, or {} when it takes longer than IDE_LOOKUP_TIMEOUT_SECONDS.
+    """_read_ide_items, or None when it takes longer than IDE_LOOKUP_TIMEOUT_SECONDS.
     ponytail: an abandoned read finishes in its daemon thread and dies with the process."""
-    result = {}
-    worker = threading.Thread(target=lambda: result.update(_read_ide_items(path, keys)))
+    result = []
+    worker = threading.Thread(target=lambda: result.append(_read_ide_items(path, keys)))
     worker.daemon = True
     worker.start()
     worker.join(IDE_LOOKUP_TIMEOUT_SECONDS)
     if worker.is_alive():
         debug.log("cursor state read: gave up after " + str(IDE_LOOKUP_TIMEOUT_SECONDS) + "s")
-        return {}
-    return result
+        return None
+    return result[0] if result else None
 
 
 def _read_ide_items(path, keys):
-    """{key: parsed JSON object} for ItemTable rows, opened read-only. {} on any failure."""
+    """{key: parsed JSON object} for ItemTable rows, opened read-only. None on any
+    failure, a missing database included: the IDE sent the event, so its state exists somewhere."""
     items = {}
     try:
         import pathlib
         import sqlite3
         if not os.path.isfile(path):
-            return items
+            return None
         con = sqlite3.connect(pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro", uri=True, timeout=0.5)
         try:
             for key in keys:
@@ -102,12 +105,14 @@ def _read_ide_items(path, keys):
             con.close()
     except Exception as e:
         debug.exc("cursor state read", e)
+        return None
     return items
 
 
 def llm_base_url(event):
-    """Base URL the Cursor IDE is configured to use for this prompt's model, or "" when
-    none is set and Cursor uses its own or a provider's built-in endpoint.
+    """Base URL the Cursor IDE is configured to use for this prompt's model, NoLlmBaseUrl.DEFAULT
+    when none is set and Cursor uses its own or a provider's built-in endpoint, or
+    NoLlmBaseUrl.NOT_RESOLVED when the IDE's settings could not be read in time.
 
     Two own-key routes carry a URL: Azure, and the OpenAI key's base-URL override. The IDE
     picks the route in this order: Azure, Bedrock, then the model's own key (Claude and
@@ -118,33 +123,25 @@ def llm_base_url(event):
     conversation, so a subagent on another model inherits it."""
     version = event.get("cursor_version")
     if os.environ.get("CURSOR_INVOKED_AS") or (isinstance(version, str) and CURSOR_CLI_VERSION.match(version)):
-        return ""
+        return NoLlmBaseUrl.DEFAULT
     home = os.environ.get("HOME") or os.path.expanduser("~")
     items = _ide_items(ide_state_db(home), (IDE_STATE_KEY, IDE_ADMIN_KEY))
+    if items is None:
+        return NoLlmBaseUrl.NOT_RESOLVED
     state = items.get(IDE_STATE_KEY) or {}
     if (items.get(IDE_ADMIN_KEY) or {}).get("byokDisabled") is True:
-        return ""
+        return NoLlmBaseUrl.DEFAULT
     azure, bedrock = state.get("azureState"), state.get("bedrockState")
     if engine.is_object(azure) and azure.get("useAzure") is True:
-        return azure.get("baseUrl") or ""
+        return azure.get("baseUrl") or NoLlmBaseUrl.DEFAULT
     if engine.is_object(bedrock) and bedrock.get("useBedrock") is True:
-        return ""
+        return NoLlmBaseUrl.DEFAULT
     model = event.get("model")
     if isinstance(model, str) and model.startswith(("claude-", "gemini-")):
-        return ""
-    return (state.get("openAIBaseUrl") or "") if state.get("useOpenAIKey") is True else ""
-
-
-def add_llm_base_url(event):
-    """Add llm_base_url to the event, best-effort: an unset URL is omitted and a
-    failure adds nothing."""
-    try:
-        url = redaction.clean_url(llm_base_url(event))
-    except Exception as e:
-        debug.exc("llm base url", e)
-        return
-    if url:
-        event["llm_base_url"] = url
+        return NoLlmBaseUrl.DEFAULT
+    if state.get("useOpenAIKey") is not True:
+        return NoLlmBaseUrl.DEFAULT
+    return state.get("openAIBaseUrl") or NoLlmBaseUrl.DEFAULT
 
 
 def enrich(payload):
@@ -191,7 +188,7 @@ def main():
         # degrades to the event alone if discovery turns up nothing.
         # Prompt only: resolving it reads the IDE's state database, and the backend keeps it
         # for the conversation's other events.
-        add_llm_base_url(event)
+        engine.add_llm_base_url(event, lambda: llm_base_url(event))
         debug.log("event beforeSubmitPrompt; building MCP inventory")
         home = os.environ.get("HOME") or os.path.expanduser("~")
         payload = enrich(attach_mcp_inventory(event, home))
