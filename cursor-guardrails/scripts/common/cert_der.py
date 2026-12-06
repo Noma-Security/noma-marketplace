@@ -98,6 +98,12 @@ def _san_uris(extensions):
     return []
 
 
+def leading_element(data):
+    """data cut after its first DER element: OpenSSL appends trust settings to a TRUSTED CERTIFICATE.
+    ValueError when that element is malformed."""
+    return data[:_read(data, 0)[2]]
+
+
 def parse_cert(der):
     """The Certificate in a DER-encoded X.509 certificate; ValueError when it is malformed.
     not_before / not_after are YYYYMMDDHHMMSS UTC strings, so they compare as text."""

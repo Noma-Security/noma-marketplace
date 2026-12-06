@@ -18,7 +18,7 @@ For more details, visit [noma.security](https://noma.security).
 ## Prerequisites
 
 - A current Codex CLI or ChatGPT desktop release with plugin hooks
-- A Noma credential: an API key from your Noma Technical Account Manager, or — on macOS/Windows fleets provisioned for Noma MDM discovery — the MDM-deployed ingestion certificate already on the machine (no separate key needed)
+- A Noma credential: an API key from your Noma Technical Account Manager, or — on fleets provisioned for Noma MDM discovery — the MDM-deployed ingestion certificate already on the machine (no separate key needed)
 - macOS, Linux, or Windows
 - Python 3.6+ — either the Noma-managed installation (`/usr/local/noma/python` or `~/.noma/python` on macOS/Linux, `C:\Program Files\Noma\python` or `C:\ProgramData\Noma\python` on Windows; deployed by the Noma fleet MDM script) or a `python3`/`python` on the `PATH` of the environment that launches Codex
 - Python 3.11+ for MCP inventory and the configured LLM base URL; prompt, tool, and response guardrails continue to work on Python 3.6–3.10
@@ -48,7 +48,7 @@ When Codex is configured with a custom base URL for its model requests, each pro
 
 ### Operating system credential store
 
-If `NOMA_API_KEY` is not in Codex's process environment, on fleets provisioned for Noma MDM discovery the hook first uses the per-endpoint token the discovery script left on the machine (`/Library/Application Support/Noma/endpoint-token` on macOS, `%ProgramData%\Noma\endpoint-token` on Windows — a short-lived device-bound token sent like an API key through `/codex/v1/hooks`), then the ingestion key from the MDM-deployed certificate (macOS System keychain / Windows LocalMachine certificate store), reporting through `/codex/v2/hooks` instead of `/codex/v1/hooks`. With none of these, it looks the key up in the current user's credential store.
+If `NOMA_API_KEY` is not in Codex's process environment, on fleets provisioned for Noma MDM discovery the hook first uses the per-endpoint token the discovery script left on the machine (`/Library/Application Support/Noma/endpoint-token` on macOS, `%ProgramData%\Noma\endpoint-token` on Windows — a short-lived device-bound token sent like an API key through `/codex/v1/hooks`), then the ingestion key from the MDM-deployed certificate (macOS System keychain / Windows LocalMachine certificate store / Linux trust store), reporting through `/codex/v2/hooks` instead of `/codex/v1/hooks`. With none of these, it looks the key up in the current user's credential store.
 
 #### macOS
 

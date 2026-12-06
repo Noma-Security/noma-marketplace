@@ -9,6 +9,7 @@ Stdlib only, no f-strings/annotations - runs on any python3.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,11 @@ CURL_NOT_SENT_EXIT_CODES = frozenset([2, 5, 6, 7, 35, 58, 60, 77, 97])
 CURL_TIMEOUT_EXIT_CODE = 28
 # subprocess.CREATE_NO_WINDOW, which Python before 3.7 lacks.
 CREATE_NO_WINDOW = 0x08000000
+# `-H @file` arrived in curl 7.55; older curl (EL7 ships 7.29) sends that argument as a literal
+# header, so the key never leaves. `-K` reads `header = "..."` lines on every curl version.
+HEADER_FILE_MIN_CURL = (7, 55)
+VERSION_PROBE_SECONDS = 5
+_header_file_support = {}
 
 
 class SendFailed(Exception):
@@ -37,15 +43,19 @@ class NotSent(SendFailed):
 
 def native_sender():
     """The curl sender for this platform, or None when curl is missing. curl always runs by
-    absolute path: /usr/bin/curl else the first curl on an absolute PATH entry; on Windows the
-    inbox curl.exe else the first curl.exe on an absolute PATH entry. A relative entry (".",
-    empty) would resolve against the agent's workspace."""
+    absolute path: /usr/bin/curl, else on macOS the first curl on an absolute PATH entry; on
+    Windows the inbox curl.exe else the first curl.exe on an absolute PATH entry. A relative
+    entry (".", empty) would resolve against the agent's workspace. Linux takes only
+    /usr/bin/curl: the MDM checks that curl's version as root, which cannot see a user's PATH,
+    and an older curl drops the key header."""
     plat = sys.platform  # via a local so static analysis doesn't prune branches
     if plat == "win32":
         binary = _windows_curl()
         return CurlSender(binary, windows=True) if binary else None
     if os.access(SYSTEM_CURL, os.X_OK):
-        return CurlSender(SYSTEM_CURL)
+        return CurlSender(SYSTEM_CURL, linux=plat.startswith("linux"))
+    if plat.startswith("linux"):
+        return None
     path = os.pathsep.join(_absolute_path_entries())
     binary = shutil.which("curl", path=path) if path else None
     return CurlSender(binary) if binary else None
@@ -89,13 +99,15 @@ class CurlSender(Sender):
     Windows store) has no /dev/fd, so there curl reads each header from its own environment
     (--variable/--expand-header, curl 8.3+): process-creation logging (EDR, Sysmon, event 4688)
     records argv, and the key must not land in it. An older curl.exe rejects the option with
-    exit 2, a not-sent failure, so urllib takes over."""
+    exit 2, a not-sent failure, so urllib takes over. On Linux a curl before 7.55 reads the
+    headers as a curl config (-K) from the same pipe instead."""
 
     name = "curl"
 
-    def __init__(self, binary, windows=False):
+    def __init__(self, binary, windows=False, linux=False):
         self.binary = binary
         self.windows = windows
+        self.linux = linux
 
     def send(self, url, headers, body, timeout):
         # -q must lead: it skips .curlrc, whose `location` would follow a redirect with the key.
@@ -112,13 +124,17 @@ class CurlSender(Sender):
                 header_args += ["--variable", "%" + variable, "--expand-header", "{{" + variable + "}}"]
             return self._run(cmd + header_args + ["--data-binary", "@-", "--ssl-no-revoke"],
                              body.encode("utf-8"), (), timeout, env)
+        if self.linux and not _reads_header_file(self.binary):
+            header_lines, header_flag, source_prefix = _header_config(headers), "-K", "/dev/fd/"
+        else:
+            header_lines = "".join(name + ": " + value + "\n" for name, value in headers.items())
+            header_flag, source_prefix = "-H", "@/dev/fd/"
         header_read, header_write = os.pipe()
         try:
-            header_lines = "".join(name + ": " + value + "\n" for name, value in headers.items())
             os.write(header_write, header_lines.encode("utf-8"))
             os.close(header_write)
             header_write = None
-            return self._run(cmd + ["-H", "@/dev/fd/" + str(header_read), "--data-binary", "@-"]
+            return self._run(cmd + [header_flag, source_prefix + str(header_read), "--data-binary", "@-"]
                              + _cacert_args(), body.encode("utf-8"), (header_read,), timeout)
         finally:
             os.close(header_read)
@@ -153,6 +169,42 @@ def _curl_errors(stderr):
     return "\n".join(line.strip() for line in lines if line.startswith("curl: "))
 
 
+def _reads_header_file(binary):
+    """True when this curl takes -H @file. An unknown version reads False: -K works on every curl."""
+    if binary not in _header_file_support:
+        _header_file_support[binary] = _probe_header_file_support(binary)
+    return _header_file_support[binary]
+
+
+def _probe_header_file_support(binary):
+    try:
+        output = subprocess.run([binary, "-q", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=VERSION_PROBE_SECONDS).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        debug.exc("curl --version", e)
+        return False
+    match = re.match(br"curl (\d+)\.(\d+)", output or b"")
+    if not match:
+        debug.log("curl --version reported no version; sending headers through -K")
+        return False
+    if (int(match.group(1)), int(match.group(2))) >= HEADER_FILE_MIN_CURL:
+        return True
+    debug.log("curl " + match.group(0)[5:].decode("ascii") + " predates -H @file; sending headers through -K")
+    return False
+
+
+def _header_config(headers):
+    """The headers as curl config lines. A line break would end the quoted value and start
+    another option, so such a header is refused before anything is sent."""
+    lines = []
+    for name, value in headers.items():
+        header = name + ": " + value
+        if "\r" in header or "\n" in header:
+            raise NotSent("header " + name + " holds a line break")
+        lines.append('header = "' + header.replace("\\", "\\\\").replace('"', '\\"') + '"\n')
+    return "".join(lines)
+
+
 def _curl_proxy_args(url):
     """-x for the system proxy urllib would use (Windows registry / macOS settings), which
     curl ignores. curl reads the *_proxy env vars itself, credentials included; like
@@ -169,16 +221,19 @@ def _curl_proxy_args(url):
     return ["-x", "http://" + proxy_parts.netloc.rpartition("@")[2]]
 
 
-def _cacert_args():
-    """--cacert from CUSTOM_CA_CERT, else CURL_CA_BUNDLE (system curl ignores the latter),
-    dropped when unreadable - the precedence of the MDM script's NOMA_CA_ARGS."""
+def _ca_file():
+    """CUSTOM_CA_CERT, else CURL_CA_BUNDLE (system curl ignores the latter), dropped when
+    unreadable - the precedence of the MDM script's NOMA_CA_ARGS."""
     ca_file = os.environ.get("CUSTOM_CA_CERT") or os.environ.get("CURL_CA_BUNDLE") or ""
-    if not ca_file:
-        return []
-    if not os.access(ca_file, os.R_OK):
+    if ca_file and not os.access(ca_file, os.R_OK):
         debug.log("CA bundle " + ca_file + " is not readable; using default TLS trust")
-        return []
-    return ["--cacert", ca_file]
+        return ""
+    return ca_file
+
+
+def _cacert_args():
+    ca_file = _ca_file()
+    return ["--cacert", ca_file] if ca_file else []
 
 
 def _curl_result(completed):
@@ -213,7 +268,28 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 def _urlopen(req, timeout):
     # Built per call, like urlopen's own opener, so proxy env vars set after import still apply.
-    return urllib.request.build_opener(_RefuseRedirects).open(req, timeout=timeout)
+    handlers = [_RefuseRedirects]
+    context = _ca_context() if sys.platform.startswith("linux") else None
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
+def _ca_context():
+    """Default trust plus the CA file, or None without a loadable one. Linux only: a host there
+    without /usr/bin/curl sends through urllib alone. urllib also runs after curl --cacert
+    failed, so it must still reach the endpoint wherever default trust would."""
+    ca_file = _ca_file()
+    if not ca_file:
+        return None
+    import ssl  # here, so a python3 built without ssl still sends through curl
+    context = ssl.create_default_context()
+    try:
+        context.load_verify_locations(cafile=ca_file)
+    except OSError as e:  # ssl.SSLError included: DER, a directory, an empty file
+        debug.exc("CA bundle " + ca_file + " not loaded; using default TLS trust", e)
+        return None
+    return context
 
 
 class UrllibSender(Sender):

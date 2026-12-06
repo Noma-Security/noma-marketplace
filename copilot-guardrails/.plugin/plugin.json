@@ -1,7 +1,7 @@
 {
   "name": "guardrails",
   "description": "Noma AIDR guardrails for GitHub Copilot",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "author": { "name": "Noma Security" },
   "hooks": "./hooks/hooks.json"
 }

@@ -48,7 +48,7 @@ The reported `username` is the global `git config user.email` when set (Copilot 
 
 ### Operating system credential store
 
-If `NOMA_API_KEY` is not in Copilot's process environment, on fleets provisioned for Noma MDM discovery the hook first uses the per-endpoint token the discovery script left on the machine (`/Library/Application Support/Noma/endpoint-token` on macOS, `%ProgramData%\Noma\endpoint-token` on Windows — a short-lived device-bound token sent like an API key through `/github-copilot/v1/hooks`), then the ingestion key from the MDM-deployed certificate (macOS System keychain / Windows LocalMachine certificate store), reporting through `/github-copilot/v2/hooks` instead of `/github-copilot/v1/hooks`. With none of these, it looks the key up in the current user's credential store.
+If `NOMA_API_KEY` is not in Copilot's process environment, on fleets provisioned for Noma MDM discovery the hook first uses the per-endpoint token the discovery script left on the machine (`/Library/Application Support/Noma/endpoint-token` on macOS, `%ProgramData%\Noma\endpoint-token` on Windows — a short-lived device-bound token sent like an API key through `/github-copilot/v1/hooks`), then the ingestion key from the MDM-deployed certificate (macOS System keychain / Windows LocalMachine certificate store / Linux trust store), reporting through `/github-copilot/v2/hooks` instead of `/github-copilot/v1/hooks`. With none of these, it looks the key up in the current user's credential store.
 
 #### macOS
 

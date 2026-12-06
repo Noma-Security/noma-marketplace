@@ -10,8 +10,8 @@
     {
       "name": "guardrails",
       "source": "./cursor-guardrails",
-      "version": "1.7.8",
-      "description": "Noma AIDR guardrails for Cursor (macOS, Windows)"
+      "version": "1.7.9",
+      "description": "Noma AIDR guardrails for Cursor (macOS, Linux, Windows)"
     }
   ]
 }

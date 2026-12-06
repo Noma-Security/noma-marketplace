@@ -17,10 +17,12 @@ credential another client stored).
 OS-portable, stdlib only, no f-strings/annotations - runs on any python3.
 """
 
+import base64
 import enum
 import getpass
 import os
 import re
+import stat
 import subprocess
 import sys
 from urllib.parse import urlparse
@@ -45,8 +47,9 @@ class KeyScope(enum.Enum):
 # an MDM-deployed inert certificate; see mdm_scripts/mobileconfig.go.
 MDM_CERT_CN = "Noma MDM Ingestion Key"
 MDM_KEY_SCHEME = "x-noma-key"
-_MDM_KEY_RE_BODY = MDM_KEY_SCHEME + ":[A-Za-z0-9+/=]+"
-_MDM_KEY_RE = MDM_KEY_SCHEME + ":([A-Za-z0-9+/=]+)"
+_INGESTION_KEY_CHARSET = "[A-Za-z0-9+/=]"
+_MDM_KEY_RE_BODY = MDM_KEY_SCHEME + ":" + _INGESTION_KEY_CHARSET + "+"
+_MDM_KEY_RE = MDM_KEY_SCHEME + ":(" + _INGESTION_KEY_CHARSET + "+)"
 
 # Second SAN entry; _MDM_KEY_RE cannot match it, so older readers still find only the ingestion key.
 MDM_BROKER_KEY_SCHEME = "x-noma-broker-key"
@@ -57,6 +60,16 @@ _MDM_ENTRY_RE = ("(" + MDM_KEY_SCHEME + "|" + MDM_BROKER_KEY_SCHEME + "):(" +
                  _BROKER_KEY_CHARSET + r"+)(?=[,\s]|$)")
 _BROKER_KEY_VALID_RE = re.compile("^" + _BROKER_KEY_CHARSET + "{16,512}" + r"\Z")
 _NOMA_HOST = "noma.security"
+
+# Each distro family's anchor folder (EL, Debian, SUSE), then the extracted store, as the MDM script scans them.
+LINUX_TRUST_STORE_DIRS = ("/etc/pki/ca-trust/source/anchors", "/usr/local/share/ca-certificates",
+                          "/etc/pki/trust/anchors", "/etc/ssl/certs")
+# update-ca-certificates also reads this folder's subfolders, one level deep.
+_LINUX_TRUST_STORE_NESTED_DIR = "/usr/local/share/ca-certificates"
+_TRUST_STORE_MAX_FILE_BYTES = 4 * 1024 * 1024
+# Marker search, not one lazy BEGIN.*?END regex: that costs about 5 ms per event on an EL bundle.
+_PEM_CERT_MARKER_RE = re.compile(b"-----(BEGIN|END) (?:TRUSTED )?CERTIFICATE-----")
+_MDM_CERT_CN_BYTES = MDM_CERT_CN.encode("ascii")
 
 
 def current_user():
@@ -370,6 +383,69 @@ def _windows_powershell_cert_keys():
     return _run([powershell, "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_CERT_PS])
 
 
+def _linux_cert_keys():
+    """"scheme=value" lines from the newest Noma certificate in the trust store, picked as on Windows; "" if absent.
+    Expiry is ignored, as in the MDM script's reader."""
+    return _newest_cert_entries([der for path in _trust_store_files() for der in _trust_store_certificates(path)
+                                 if _MDM_CERT_CN_BYTES in der])
+
+
+def _trust_store_files():
+    """Each regular file in the trust-store folders once (Debian links every certificate twice), in scan order."""
+    folders = []
+    for folder in LINUX_TRUST_STORE_DIRS:
+        folders.append(folder)
+        if folder == _LINUX_TRUST_STORE_NESTED_DIR:
+            folders.extend(path for path in _visible_entries(folder) if os.path.isdir(path))
+    seen = set()
+    for folder in folders:
+        for path in _visible_entries(folder):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            identity = (info.st_dev, info.st_ino)
+            if stat.S_ISREG(info.st_mode) and identity not in seen:
+                seen.add(identity)
+                yield path
+
+
+def _visible_entries(folder):
+    """Sorted paths in folder without dot entries, which the MDM script's glob skips too."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        debug.exc("trust store folder " + folder, e)
+        return []
+    return [os.path.join(folder, name) for name in sorted(names) if not name.startswith(".")]
+
+
+def _trust_store_certificates(path):
+    """DER certificates in a trust-store file: each PEM block, else the whole file as DER."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(_TRUST_STORE_MAX_FILE_BYTES + 1)
+    except OSError as e:
+        debug.exc("trust store file " + path, e)
+        return []
+    if len(data) > _TRUST_STORE_MAX_FILE_BYTES:
+        debug.log("trust store file skipped, over " + str(_TRUST_STORE_MAX_FILE_BYTES) + " bytes: " + path)
+        return []
+    pem_seen, body_start, certificates = False, None, []
+    for marker in _PEM_CERT_MARKER_RE.finditer(data):
+        if marker.group(1) == b"BEGIN":
+            pem_seen, body_start = True, marker.end()
+        elif body_start is not None:
+            try:
+                certificates.append(cert_der.leading_element(base64.b64decode(data[body_start:marker.start()])))
+            except ValueError as e:
+                debug.exc("trust store PEM block in " + path, e)
+            body_start = None
+    return certificates if pem_seen else [data]
+
+
 def valid_broker_key(key):
     return bool(_BROKER_KEY_VALID_RE.match(key)) and not key.startswith("//")
 
@@ -381,6 +457,8 @@ def resolve_mdm_cert_keys():
         output = _windows_cert_keys()
     elif plat == "darwin":
         output = _macos_cert_keys()
+    elif plat == "linux":
+        output = _linux_cert_keys()
     else:
         debug.log("no MDM ingestion certificate source on platform=" + plat)
         return "", ""

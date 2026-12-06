@@ -17,11 +17,11 @@ File format (three lines)::
     expires_at=2026-09-16T10:00:00Z
     <base64 body>
 
-macOS body: nonce[16] || ciphertext || tag[32] with k = HMAC-SHA256(key=FORMAT,
+macOS and Linux body: nonce[16] || ciphertext || tag[32] with k = HMAC-SHA256(key=FORMAT,
 msg=host_id), keystream block i = HMAC(k, nonce || be32(i)), tag = HMAC(k, b"tag"
 || nonce || ciphertext). Windows body: DPAPI CryptProtectData(token,
-entropy=host_id) in LocalMachine scope. host_id is the macOS IOPlatformUUID or
-the Windows MachineGuid.
+entropy=host_id) in LocalMachine scope. host_id is the macOS IOPlatformUUID, the
+Windows MachineGuid, or the Linux machine-id (world-readable, unlike the DMI uuid).
 
 ``read_token()`` returns "" on any failure, expiry or tamper so the
 caller falls through to the next credential source. OS-portable, stdlib only,
@@ -46,29 +46,40 @@ MACOS_TOKEN_PATH = "/Library/Application Support/Noma/endpoint-token"
 WINDOWS_TOKEN_RELPATH = os.path.join("Noma", "endpoint-token")
 MACHINE_GUID_KEY = "SOFTWARE\\Microsoft\\Cryptography"
 MACHINE_GUID_VALUE = "MachineGuid"
+LINUX_TOKEN_PATH = "/etc/noma/endpoint-token"
+# dbus's copy only when /etc/machine-id is missing or invalid, never when unreadable: root and the user must agree.
+LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 
 _NONCE_LEN = 16
 _TAG_LEN = 32
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 _IOREG_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"')
+# The MDM wrapper's rule: whitespace stripped, 32 lowercase hex, not all zero.
+_MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+_ZERO_MACHINE_ID = "0" * 32
 _MAX_FILE_BYTES = 4096
 
 
 def token_path():
     """Where the discovery script writes the token for this platform."""
-    if sys.platform == "win32":
+    plat = sys.platform  # via a local so static analysis doesn't prune branches
+    if plat == "win32":
         return os.path.join(os.environ.get("ProgramData") or "C:\\ProgramData", WINDOWS_TOKEN_RELPATH)
+    if plat == "linux":
+        return LINUX_TOKEN_PATH
     return MACOS_TOKEN_PATH
 
 
 def host_id():
     """The device id the token is wrapped with: IOPlatformUUID on macOS, MachineGuid
-    on Windows; "" elsewhere or on failure."""
+    on Windows, machine-id on Linux; "" elsewhere or on failure."""
     plat = sys.platform  # via a local so static analysis doesn't prune branches
     if plat == "darwin":
         return _macos_platform_uuid()
     if plat == "win32":
         return _windows_machine_guid()
+    if plat == "linux":
+        return _linux_machine_id()
     return ""
 
 
@@ -92,6 +103,23 @@ def _windows_machine_guid():
     except Exception as e:
         debug.exc("machine guid read", e)
         return ""
+
+
+def _linux_machine_id():
+    for path in LINUX_MACHINE_ID_PATHS:
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read(_MAX_FILE_BYTES)
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            debug.exc("machine id read " + path, e)
+            return ""
+        value = b"".join(raw.split()).decode("ascii", "replace")
+        if _MACHINE_ID_RE.match(value) and value != _ZERO_MACHINE_ID:
+            return value
+        debug.log("machine id in " + path + " is not valid")
+    return ""
 
 
 def read_token():
@@ -170,7 +198,7 @@ def _unwrap(body, device):
         return ""
 
 
-# --- macOS: HMAC-SHA256 keystream + tag, keyed by the device id ---------------
+# --- macOS and Linux: HMAC-SHA256 keystream + tag, keyed by the device id -----
 
 def derive_key(device):
     return hmac.new(FORMAT.encode("utf-8"), device.encode("utf-8"), hashlib.sha256).digest()

@@ -20,7 +20,7 @@ ASK verdicts on shell commands and MCP tool calls are answered with Cursor's `pe
 ## Prerequisites
 
 - Cursor with plugin support
-- **Noma credential**: an API Key requested for this plugin from your Noma Technical Account Manager (not an API Key you create within the Noma Console), or — on macOS/Windows fleets provisioned for Noma MDM discovery — the MDM-deployed ingestion certificate already on the machine (no separate key needed)
+- **Noma credential**: an API Key requested for this plugin from your Noma Technical Account Manager (not an API Key you create within the Noma Console), or — on fleets provisioned for Noma MDM discovery — the MDM-deployed ingestion certificate already on the machine (no separate key needed)
 - **Supported OS**: macOS, Linux, or Windows — one plugin, identical behavior on all three
 - [`uv`](https://docs.astral.sh/uv/) on the `PATH` Cursor launches hooks with — `uv` supplies the Python the hook needs; no system `python3` or `pip` packages required
 
@@ -87,7 +87,7 @@ The hook resolves the key in this order — first match wins:
 
 1. Environment variable `NOMA_API_KEY` (in Cursor's process environment)
 2. Per-endpoint token left by the Noma MDM discovery script (`/Library/Application Support/Noma/endpoint-token` on macOS, `%ProgramData%\Noma\endpoint-token` on Windows) — a short-lived token bound to this device that the script obtains with the fleet's ingestion key; sent like an API key through `/cursor/v1/hooks`
-3. Noma MDM discovery ingestion certificate (macOS System keychain / Windows LocalMachine certificate store) — on fleets provisioned for Noma MDM discovery, the hook reuses that credential and reports through `/cursor/v2/hooks` instead of `/cursor/v1/hooks`
+3. Noma MDM discovery ingestion certificate (macOS System keychain / Windows LocalMachine certificate store / Linux trust store) — on fleets provisioned for Noma MDM discovery, the hook reuses that credential and reports through `/cursor/v2/hooks` instead of `/cursor/v1/hooks`
 4. OS credential store entry `noma-guardrails` (see Configuration above)
 
 With no key the hook sends nothing and stays silent (fail-open). Set `NOMA_DEBUG=1` and check `~/.noma/cursor-guardrails-debug.log` to see which lookup steps ran.
