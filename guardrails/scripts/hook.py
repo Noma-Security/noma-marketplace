@@ -20,22 +20,28 @@ import json
 import os
 import re
 import sys
+import time
+
+# Before the common import, so its cost counts as startup.
+STARTED = time.monotonic()
 
 try:
-    from common import installed_config, engine, credentials, transport, debug, redaction
+    from common import installed_config, engine, credentials, transport, debug, redaction, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, engine, credentials, transport, debug, redaction
+    from common import installed_config, engine, credentials, transport, debug, redaction, timing
 
 from mcp_discovery import discover_claude_code
 
 NoLlmBaseUrl = engine.NoLlmBaseUrl
+timing.start(STARTED)
 
 # Noma-specific config, passed into the generic common/ package so it stays
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.7"
+HOOK_VERSION = "2.10.8"
+timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
 DEBUG_LOG_FILENAME = "claude-code-guardrails-debug.log"
@@ -101,6 +107,7 @@ def llm_base_url(env=None):
     return url
 
 
+@timing.span("identity")
 def enrich(payload):
     """Add hostname/username to the payload dict (best-effort, never raises).
 
@@ -187,7 +194,8 @@ def event_model(event):
     and PostModelSwitch (`to_model`), so main-agent events send none. Every subagent event sends the
     subagent's own: from its meta file, else from its transcript."""
     if event.get("agent_id"):
-        return subagent_meta_model(event) or transcript_model(event)
+        with timing.span("transcript_tail"):
+            return subagent_meta_model(event) or transcript_model(event)
     return ""
 
 
@@ -204,7 +212,8 @@ def main():
 
     event = None
     try:
-        parsed = json.loads(raw)
+        with timing.span("stdin"):
+            parsed = json.loads(raw)
         if isinstance(parsed, dict):
             event = parsed
             event["hook_version"] = HOOK_VERSION
@@ -235,10 +244,13 @@ def main():
         home = os.environ.get("HOME") or os.path.expanduser("~")
         payload = enrich(engine.build_payload(event, discover_claude_code, home, os.getcwd()))
         debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
-        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with timing.span("serialize"):
+            payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     elif event is not None:
         debug.log("event " + str(event.get("hook_event_name")) + "; no inventory")
-        payload_str = json.dumps(enrich(event), ensure_ascii=False, separators=(",", ":"))
+        payload = enrich(event)
+        with timing.span("serialize"):
+            payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     else:
         # stdin was not valid JSON - forward it verbatim, unenriched.
         debug.log("stdin not valid JSON; forwarding verbatim (" + str(len(raw)) + " bytes)")

@@ -95,6 +95,7 @@ All plugins share the same configuration surface:
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint: `https` on `*.noma.security`, or loopback. Any other value falls back to the default unless a trusted `config.json` set it (the admin-owned machine file, or the one a managed install put next to the hooks), and that file's value wins over the environment. A managed install ignores an environment value that file did not set |
 | `NOMA_DRYRUN`  | —                           | print the payload instead of sending (testing)                                                                                          |
 | `NOMA_DEBUG`   | —                           | diagnostic trace to a rotated per-user log file (never secrets)                                                                         |
+| `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 | `NOMA_HOOKS_PATH` | agent hooks path | replaces the hooks path of the POST (a plain `/a/b` path, else ignored); the MDM post-install probe sets `/probe/hooks/v1` |
 | `CUSTOM_CA_CERT` / `CURL_CA_BUNDLE` | —      | macOS/Linux: a readable PEM (e.g. a corporate TLS-inspection root) passed to `curl` as `--cacert`; on Linux also added to the `urllib` fallback's default trust (skipped when it does not load); `CUSTOM_CA_CERT` wins |
 

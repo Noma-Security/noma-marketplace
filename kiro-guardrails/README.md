@@ -67,6 +67,7 @@ Supported surfaces: Kiro CLI with the V3 agent engine and Kiro IDE 1.x. The V2 C
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint; events are posted to `<url>/kiro/v1/hooks` |
 | `NOMA_DRYRUN` | — | Print the payload instead of sending it |
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/kiro-guardrails-debug.log` |
+| `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 
 Kiro runs hooks with the environment of the Kiro process; set these variables where Kiro is launched.
 

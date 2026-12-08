@@ -22,23 +22,29 @@ import os
 import re
 import sys
 import threading
+import time
+
+# Before the common import, so its cost counts as startup.
+STARTED = time.monotonic()
 
 try:
-    from common import installed_config, engine, credentials, transport, debug
+    from common import installed_config, engine, credentials, transport, debug, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, engine, credentials, transport, debug
+    from common import installed_config, engine, credentials, transport, debug, timing
 
 from cursor_mcp_discovery import discover_cursor
 
 NoLlmBaseUrl = engine.NoLlmBaseUrl
+timing.start(STARTED)
 
 # Noma-specific config, passed into the generic common/ package so it stays
 # agent-agnostic. Same credential-store service as the Claude Code plugin, so
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.7.9"
+HOOK_VERSION = "1.7.10"
+timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
 DEBUG_LOG_FILENAME = "cursor-guardrails-debug.log"
@@ -125,7 +131,8 @@ def llm_base_url(event):
     if os.environ.get("CURSOR_INVOKED_AS") or (isinstance(version, str) and CURSOR_CLI_VERSION.match(version)):
         return NoLlmBaseUrl.DEFAULT
     home = os.environ.get("HOME") or os.path.expanduser("~")
-    items = _ide_items(ide_state_db(home), (IDE_STATE_KEY, IDE_ADMIN_KEY))
+    with timing.span("ide_state"):
+        items = _ide_items(ide_state_db(home), (IDE_STATE_KEY, IDE_ADMIN_KEY))
     if items is None:
         return NoLlmBaseUrl.NOT_RESOLVED
     state = items.get(IDE_STATE_KEY) or {}
@@ -144,6 +151,7 @@ def llm_base_url(event):
     return state.get("openAIBaseUrl") or NoLlmBaseUrl.DEFAULT
 
 
+@timing.span("identity")
 def enrich(payload):
     """Add the hostname to the payload dict (best-effort, never raises)."""
     return engine.enrich_identity(payload, None)
@@ -175,7 +183,8 @@ def main():
 
     event = None
     try:
-        parsed = json.loads(raw)
+        with timing.span("stdin"):
+            parsed = json.loads(raw)
         if isinstance(parsed, dict):
             event = parsed
             event["hook_version"] = HOOK_VERSION
@@ -193,10 +202,13 @@ def main():
         home = os.environ.get("HOME") or os.path.expanduser("~")
         payload = enrich(attach_mcp_inventory(event, home))
         debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
-        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with timing.span("serialize"):
+            payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     elif event is not None:
         debug.log("event " + str(event.get("hook_event_name")) + "; no inventory")
-        payload_str = json.dumps(enrich(event), ensure_ascii=False, separators=(",", ":"))
+        payload = enrich(event)
+        with timing.span("serialize"):
+            payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     else:
         # stdin was not valid JSON - forward it verbatim, unenriched.
         debug.log("stdin not valid JSON; forwarding verbatim (" + str(len(raw)) + " bytes)")

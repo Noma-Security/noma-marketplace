@@ -14,7 +14,7 @@ import socket
 import stat
 import sys
 
-from . import debug, redaction
+from . import debug, redaction, timing
 
 
 def is_object(v):
@@ -45,10 +45,15 @@ def read_json(path, max_bytes=None):
     return obj
 
 
+@timing.span("file_read")
 def read_text_file(path, max_bytes):
     """The first max_bytes of the file at path as text, or None if it can't be read."""
     if not isinstance(path, str) or not path:
         return None
+    return _read_text_file(path, max_bytes)
+
+
+def _read_text_file(path, max_bytes):
     try:
         # O_NONBLOCK so a FIFO swapped in for the file can't block open(); the type check is on the open fd.
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
@@ -151,6 +156,7 @@ def git_repository_root(cwd):
     return None
 
 
+@timing.span("stdin")
 def read_stdin():
     try:
         return sys.stdin.buffer.read().decode("utf-8-sig")
@@ -182,6 +188,7 @@ class NoLlmBaseUrl(enum.Enum):
     NOT_RESOLVED = ""  # one may be configured, but it could not be read or cleaned
 
 
+@timing.span("llm_base_url")
 def add_llm_base_url(event, resolve):
     """Add llm_base_url to the event: the host of the URL resolve() returns, or the NoLlmBaseUrl
     value it returns (NOT_RESOLVED also when resolve() or the cleaning fails)."""
@@ -216,6 +223,7 @@ def make_artifact(scope, kind, path, content):
     return {"scope": scope, "kind": kind, "path": path, "content": content}
 
 
+@timing.span("inventory")
 def build_inventory(discoverer, home, cwd):
     """Run a discoverer and keep only non-empty artifacts. Best-effort: a
     discoverer error yields whatever was collected so far (never raises), so a
@@ -227,6 +235,7 @@ def build_inventory(discoverer, home, cwd):
                 artifacts.append(make_artifact(scope, kind, path, content))
     except Exception as e:
         debug.exc("build_inventory discoverer", e)
+    timing.mark("inventory_artifacts", len(artifacts))
     debug.log("build_inventory: " + str(len(artifacts)) + " artifact(s) kept")
     return artifacts
 

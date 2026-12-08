@@ -42,10 +42,10 @@ import os
 import sys
 
 try:
-    from common import engine, debug, mcp_utils, redaction
+    from common import engine, debug, mcp_utils, redaction, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils, redaction
+    from common import engine, debug, mcp_utils, redaction, timing
 
 try:
     import tomllib
@@ -377,19 +377,21 @@ def collect_codex_artifacts(home, cwd):
 
     artifacts = []
     try:
-        system_path = _system_config_path()
-        system_doc = None
-        if system_path:
-            system_doc, ok = _read_doc(system_path)
+        with timing.span("inventory.managed"):
+            system_path = _system_config_path()
+            system_doc = None
+            if system_path:
+                system_doc, ok = _read_doc(system_path)
+                if not ok:
+                    return [], False
+                _append_servers(artifacts, "system", system_path, system_doc)
+
+        with timing.span("inventory.user"):
+            user_path = os.path.join(_codex_home(home), CODEX_CONFIG_FILENAME)
+            user_doc, ok = _read_doc(user_path)
             if not ok:
                 return [], False
-            _append_servers(artifacts, "system", system_path, system_doc)
-
-        user_path = os.path.join(_codex_home(home), CODEX_CONFIG_FILENAME)
-        user_doc, ok = _read_doc(user_path)
-        if not ok:
-            return [], False
-        _append_servers(artifacts, "user", user_path, user_doc)
+            _append_servers(artifacts, "user", user_path, user_doc)
 
         trust_map = _trust_map(system_doc)
         trust_map.update(_trust_map(user_doc))
@@ -405,22 +407,24 @@ def collect_codex_artifacts(home, cwd):
             markers = _DEFAULT_PROJECT_ROOT_MARKERS
 
         if isinstance(cwd, str) and cwd != "":
-            absolute_cwd = os.path.abspath(cwd)
-            directories = _project_config_dirs(absolute_cwd, markers)
-            project_root = directories[0]
-            repo_root = engine.git_repository_root(absolute_cwd)
-            for directory in directories:
-                project_path = os.path.join(directory, ".codex", CODEX_CONFIG_FILENAME)
-                if not engine.file_exists(project_path):
-                    continue
-                if not _is_trusted(directory, project_root, repo_root, trust_map):
-                    debug.log("codex discovery: project " + str(directory) + " not trusted; skipped")
-                    continue
-                project_doc, ok = _read_doc(project_path)
-                if not ok:
-                    return [], False
-                _append_servers(artifacts, "project", project_path, project_doc)
-        artifacts.extend(_collect_plugin_artifacts(home))
+            with timing.span("inventory.project"):
+                absolute_cwd = os.path.abspath(cwd)
+                directories = _project_config_dirs(absolute_cwd, markers)
+                project_root = directories[0]
+                repo_root = engine.git_repository_root(absolute_cwd)
+                for directory in directories:
+                    project_path = os.path.join(directory, ".codex", CODEX_CONFIG_FILENAME)
+                    if not engine.file_exists(project_path):
+                        continue
+                    if not _is_trusted(directory, project_root, repo_root, trust_map):
+                        debug.log("codex discovery: project " + str(directory) + " not trusted; skipped")
+                        continue
+                    project_doc, ok = _read_doc(project_path)
+                    if not ok:
+                        return [], False
+                    _append_servers(artifacts, "project", project_path, project_doc)
+        with timing.span("inventory.plugins"):
+            artifacts.extend(_collect_plugin_artifacts(home))
     except Exception as e:
         debug.exc("codex discovery", e)
         return [], False

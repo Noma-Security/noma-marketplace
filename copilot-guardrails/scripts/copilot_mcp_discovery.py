@@ -16,10 +16,10 @@ import os
 import sys
 
 try:
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 
 
 # Copilot's documented manifest search order; "" is the plugin root itself.
@@ -155,14 +155,17 @@ def discover_copilot(home, cwd):
     the engine later drops any whose server map is empty."""
     copilot_root = copilot_home(home)
     candidates = []
-    candidates.extend(_file_candidate(
-        "user", "copilot_mcp_json", os.path.join(copilot_root, "mcp-config.json"), False))
-    for directory in _project_dirs(cwd):
+    with timing.span("inventory.user"):
         candidates.extend(_file_candidate(
-            "project", "copilot_github_mcp_json", os.path.join(directory, ".github", "mcp.json"), True))
-        candidates.extend(_file_candidate(
-            "project", "copilot_project_mcp_json", os.path.join(directory, ".mcp.json"), True))
-    candidates.extend(_discover_plugins(copilot_root))
+            "user", "copilot_mcp_json", os.path.join(copilot_root, "mcp-config.json"), False))
+    with timing.span("inventory.project"):
+        for directory in _project_dirs(cwd):
+            candidates.extend(_file_candidate(
+                "project", "copilot_github_mcp_json", os.path.join(directory, ".github", "mcp.json"), True))
+            candidates.extend(_file_candidate(
+                "project", "copilot_project_mcp_json", os.path.join(directory, ".mcp.json"), True))
+    with timing.span("inventory.plugins"):
+        candidates.extend(_discover_plugins(copilot_root))
 
     if debug.enabled():
         for scope, kind, path, content in candidates:

@@ -23,17 +23,23 @@ import sys
 import time
 import urllib.parse
 
+# Before the common import, so its cost counts as startup.
+STARTED = time.monotonic()
+
 try:
-    from common import installed_config, credentials, debug, engine, http_senders, transport
+    from common import installed_config, credentials, debug, engine, http_senders, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, http_senders, transport
+    from common import installed_config, credentials, debug, engine, http_senders, timing, transport
 
 from kiro_mcp_discovery import discover_kiro, kiro_home
 
+timing.start(STARTED)
+
 
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.3.8"
+HOOK_VERSION = "1.3.9"
+timing.mark("hook_version", HOOK_VERSION)
 # Kiro has one route: it takes the ingestion key (bare), or the per-endpoint JWT or MDM broker key (Bearer).
 HOOKS_PATH = "/kiro/v1/hooks"
 DEBUG_LOG_FILENAME = "kiro-guardrails-debug.log"
@@ -124,6 +130,7 @@ def find_session_messages(home, cwd, session_id):
     return ""
 
 
+@timing.span("transcript_tail")
 def _transcript_tail(path):
     """Whole JSONL records from the end of the file, at most TRANSCRIPT_TAIL_BYTES.
     One byte before the window is read to tell a record boundary from a cut record."""
@@ -235,7 +242,8 @@ def whoami_email(timeout=WHOAMI_TIMEOUT_SECONDS):
     cli = kiro_cli_path()
     if not cli:
         return ""
-    out = _run([cli, "whoami", "--format", "json"], min(timeout, WHOAMI_TIMEOUT_SECONDS))
+    with timing.span("identity.whoami"):
+        out = _run([cli, "whoami", "--format", "json"], min(timeout, WHOAMI_TIMEOUT_SECONDS))
     first = out.strip().split("\n", 1)[0] if out.strip() else ""
     try:
         doc = json.loads(first)
@@ -333,6 +341,7 @@ def git_email(timeout=WHOAMI_TIMEOUT_SECONDS):
     return _run(["git", "config", "--global", "--default", "", "--get", "user.email"], timeout).strip()
 
 
+@timing.span("identity")
 def account_email():
     """Email for every UserPromptSubmit: the Kiro sign-in (kiro-cli, else the
     IDE's own token), else the OS directory, else the global git identity,
@@ -357,6 +366,7 @@ def account_email():
                                     bounded("git", git_email)))
 
 
+@timing.span("identity")
 def enrich(event):
     """Every event carries the OS user; the email travels on UserPromptSubmit
     only, and the backend caches it per session, sliding its TTL on each event."""
@@ -416,7 +426,8 @@ def main():
 
     raw = engine.read_stdin()
     try:
-        event = json.loads(raw)
+        with timing.span("stdin"):
+            event = json.loads(raw)
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         return 0
@@ -448,7 +459,8 @@ def main():
         payload["plugin_version"] = version
 
     replies = []
-    payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with timing.span("serialize"):
+        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH, scheme=scheme, on_response=replies.append,
                    budget_seconds=deadline - time.monotonic())
     return apply_decision(event_name, replies[0] if replies else None)

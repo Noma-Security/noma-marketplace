@@ -10,19 +10,26 @@ transport. Stdlib only; Python 3.6+.
 import json
 import os
 import sys
+import time
+
+# Before the common import, so its cost counts as startup.
+STARTED = time.monotonic()
 
 try:
-    from common import installed_config, credentials, debug, engine, transport
+    from common import installed_config, credentials, debug, engine, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, transport
+    from common import installed_config, credentials, debug, engine, timing, transport
 
 from copilot_mcp_discovery import copilot_home, discover_copilot
+
+timing.start(STARTED)
 
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.6.8"
+HOOK_VERSION = "1.6.9"
+timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/github-copilot/v1/hooks"
 HOOKS_PATH_V2 = "/github-copilot/v2/hooks"
 DEBUG_LOG_FILENAME = "copilot-guardrails-debug.log"
@@ -93,6 +100,7 @@ def plugin_version():
 TRANSCRIPT_TAIL_BYTES = 1024 * 1024
 
 
+@timing.span("transcript_tail")
 def _transcript_tail(transcript_path):
     """Whole JSONL records from the end of the file, at most TRANSCRIPT_TAIL_BYTES.
     One byte before the window is read to tell a record boundary from a cut record."""
@@ -155,6 +163,7 @@ def normalize(event, argv_event):
     return event
 
 
+@timing.span("identity")
 def enrich(event):
     """username is the global git user.email when set (Copilot never exposes an
     account email), else the logged-in GitHub login, else the OS user."""
@@ -172,7 +181,8 @@ def main():
 
     raw = engine.read_stdin()
     try:
-        event = json.loads(raw)
+        with timing.span("stdin"):
+            event = json.loads(raw)
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         return 0
@@ -198,7 +208,8 @@ def main():
     if version:
         payload["pluginVersion"] = version
 
-    payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with timing.span("serialize"):
+        payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
         return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="")
     return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH)

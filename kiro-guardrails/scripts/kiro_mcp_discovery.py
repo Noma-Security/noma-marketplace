@@ -22,10 +22,10 @@ import os
 import sys
 
 try:
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 
 
 KIND_MCP_JSON = "kiro_mcp_json"
@@ -95,13 +95,16 @@ def discover_kiro(home, cwd):
     later drops any whose server map is empty."""
     root = kiro_home(home)
     candidates = []
-    candidates.extend(_file_candidate("user", KIND_MCP_JSON, os.path.join(root, "settings", "mcp.json")))
-    candidates.extend(_agent_candidates("user", os.path.join(root, "agents")))
+    with timing.span("inventory.user"):
+        candidates.extend(_file_candidate("user", KIND_MCP_JSON, os.path.join(root, "settings", "mcp.json")))
+        candidates.extend(_agent_candidates("user", os.path.join(root, "agents")))
     if isinstance(cwd, str) and cwd != "":
-        candidates.extend(_file_candidate("project", KIND_MCP_JSON, os.path.join(cwd, MCP_SETTINGS_RELPATH)))
-        candidates.extend(_agent_candidates("project", os.path.join(cwd, ".kiro", "agents")))
-    candidates.extend(_file_candidate(
-        "user", KIND_LEGACY_MCP_JSON, os.path.join(home, ".aws", "amazonq", "mcp.json")))
+        with timing.span("inventory.project"):
+            candidates.extend(_file_candidate("project", KIND_MCP_JSON, os.path.join(cwd, MCP_SETTINGS_RELPATH)))
+            candidates.extend(_agent_candidates("project", os.path.join(cwd, ".kiro", "agents")))
+    with timing.span("inventory.user"):
+        candidates.extend(_file_candidate(
+            "user", KIND_LEGACY_MCP_JSON, os.path.join(home, ".aws", "amazonq", "mcp.json")))
 
     if debug.enabled():
         for scope, kind, path, content in candidates:

@@ -12,10 +12,10 @@ import os
 import sys
 
 try:
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 
 
 # Path module for comparisons only (filesystem access stays on os.path).
@@ -214,33 +214,39 @@ def discover_claude_code(home, cwd):
       managed      : enterprise managed-mcp.json / managed-settings.json
       remote       : server-pushed ~/.claude/remote-settings.json
     """
-    root = engine.git_repository_root(cwd) or cwd
+    with timing.span("inventory.project"):
+        root = engine.git_repository_root(cwd) or cwd
     if root != cwd:
         debug.log("discovery: project root " + str(root) + " (cwd " + str(cwd) + ")")
 
     candidates = []
-    candidates.extend(_claude_json_candidates(home, root))
-    candidates.extend(mcp_utils.mcp_file_candidates("user", "claude_mcp_json", os.path.join(home, ".claude")))
-    candidates.extend(mcp_utils.mcp_file_candidates("project", "claude_mcp_json", root))
-    candidates.extend(_discover_plugins(home, root))
+    # ~/.claude.json also holds the per-project ("local") servers; it is read once, so it counts as user.
+    with timing.span("inventory.user"):
+        candidates.extend(_claude_json_candidates(home, root))
+        candidates.extend(mcp_utils.mcp_file_candidates("user", "claude_mcp_json", os.path.join(home, ".claude")))
+    with timing.span("inventory.project"):
+        candidates.extend(mcp_utils.mcp_file_candidates("project", "claude_mcp_json", root))
+    with timing.span("inventory.plugins"):
+        candidates.extend(_discover_plugins(home, root))
 
-    # Managed MCP config (enterprise-deployed); first existing path wins.
-    managed_mcp = _first_existing(MANAGED_MCP_PATHS)
-    if managed_mcp:
-        candidates.append(("managed", "claude_managed_mcp_json", managed_mcp,
-                           mcp_utils.build_server_content(engine.read_json(managed_mcp))))
+    with timing.span("inventory.managed"):
+        # Managed MCP config (enterprise-deployed); first existing path wins.
+        managed_mcp = _first_existing(MANAGED_MCP_PATHS)
+        if managed_mcp:
+            candidates.append(("managed", "claude_managed_mcp_json", managed_mcp,
+                               mcp_utils.build_server_content(engine.read_json(managed_mcp))))
 
-    # Settings files hold unrelated/secret state, so only their mcpServers/servers
-    # block is taken, never the whole file. Server-pushed "remote" settings
-    # outrank enterprise "managed" settings.
-    remote_settings = os.path.join(home, ".claude", "remote-settings.json")
-    candidates.append(("remote", "claude_settings_json", remote_settings,
-                       mcp_utils.build_server_content(engine.read_json(remote_settings))))
+        # Settings files hold unrelated/secret state, so only their mcpServers/servers
+        # block is taken, never the whole file. Server-pushed "remote" settings
+        # outrank enterprise "managed" settings.
+        remote_settings = os.path.join(home, ".claude", "remote-settings.json")
+        candidates.append(("remote", "claude_settings_json", remote_settings,
+                           mcp_utils.build_server_content(engine.read_json(remote_settings))))
 
-    managed_settings = _first_existing(MANAGED_SETTINGS_PATHS)
-    if managed_settings:
-        candidates.append(("managed", "claude_settings_json", managed_settings,
-                           mcp_utils.build_server_content(engine.read_json(managed_settings))))
+        managed_settings = _first_existing(MANAGED_SETTINGS_PATHS)
+        if managed_settings:
+            candidates.append(("managed", "claude_settings_json", managed_settings,
+                               mcp_utils.build_server_content(engine.read_json(managed_settings))))
 
     if debug.enabled():
         for scope, kind, path, content in candidates:

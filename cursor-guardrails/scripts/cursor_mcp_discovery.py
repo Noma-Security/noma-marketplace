@@ -26,10 +26,10 @@ import os
 import sys
 
 try:
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils
+    from common import engine, debug, mcp_utils, timing
 
 # Cursor holds both a plugin's plugin.json and a marketplace's marketplace.json
 # under a .cursor-plugin subdirectory.
@@ -72,16 +72,19 @@ def discover_cursor(home, workspace_roots):
     multi-root); duplicates and non-string entries are skipped.
     """
     candidates = []
-    candidates.extend(mcp_utils.mcp_file_candidates("user", "cursor_mcp_json", os.path.join(home, ".cursor")))
+    with timing.span("inventory.user"):
+        candidates.extend(mcp_utils.mcp_file_candidates("user", "cursor_mcp_json", os.path.join(home, ".cursor")))
 
-    seen = set()
-    for root in workspace_roots or []:
-        if not isinstance(root, str) or root == "" or root in seen:
-            continue
-        seen.add(root)
-        candidates.extend(mcp_utils.mcp_file_candidates("workspace", "cursor_mcp_json", os.path.join(root, ".cursor")))
+    with timing.span("inventory.project"):
+        seen = set()
+        for root in workspace_roots or []:
+            if not isinstance(root, str) or root == "" or root in seen:
+                continue
+            seen.add(root)
+            candidates.extend(mcp_utils.mcp_file_candidates("workspace", "cursor_mcp_json", os.path.join(root, ".cursor")))
 
-    candidates.extend(_discover_plugins(home))
+    with timing.span("inventory.plugins"):
+        candidates.extend(_discover_plugins(home))
 
     if debug.enabled():
         for scope, kind, path, content in candidates:

@@ -31,6 +31,7 @@ from . import cert_der
 from . import debug
 from . import endpoint_token
 from . import installed_config
+from . import timing
 
 
 class KeyScope(enum.Enum):
@@ -193,6 +194,7 @@ def read_store_entry(service, account):
     return _unix_key(service, account)
 
 
+@timing.span("credentials.store")
 def _from_store(service):
     """The API key from the OS credential store for the current user; "" if none."""
     plat = sys.platform  # via a local so static analysis doesn't prune branches
@@ -450,6 +452,7 @@ def valid_broker_key(key):
     return bool(_BROKER_KEY_VALID_RE.match(key)) and not key.startswith("//")
 
 
+@timing.span("credentials.mdm_cert")
 def resolve_mdm_cert_keys():
     """(ingestion_key, broker_key) from one certificate read; "" when absent or malformed."""
     plat = sys.platform  # via a local so static analysis doesn't prune branches
@@ -506,7 +509,15 @@ def resolve_api_key(service=None, api_url=None):
 
     `api_url` must be the URL the hook posts to (transport.api_url()), not raw
     NOMA_API_URL: transport can ignore an env URL, and the key must follow the URL used."""
-    key, _ = installed_config.env_value("NOMA_API_KEY")
+    key, key_scope = _resolve_api_key(service, api_url)
+    timing.mark("key_source", getattr(key_scope, "value", None))
+    return key, key_scope
+
+
+@timing.span("credentials")
+def _resolve_api_key(service, api_url):
+    with timing.span("credentials.env"):
+        key, _ = installed_config.env_value("NOMA_API_KEY")
     if key:
         debug.log("API key resolved from NOMA_API_KEY env/settings")
         return key, KeyScope.ENV
@@ -519,7 +530,9 @@ def resolve_api_key(service=None, api_url=None):
     key = endpoint_token.read_token()
     if key:
         return key, KeyScope.ENDPOINT_TOKEN
-    key = resolve_ingestion_key() if cert_ingestion_key is None else cert_ingestion_key
+    if cert_ingestion_key is None:
+        cert_ingestion_key = resolve_ingestion_key()
+    key = cert_ingestion_key
     if key:
         return key, KeyScope.DATA_COLLECTOR_KEY
     if not service:

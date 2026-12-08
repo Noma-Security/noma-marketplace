@@ -32,7 +32,7 @@ import json
 import os
 import sys
 
-from . import debug, engine
+from . import debug, engine, timing
 
 CONFIG_FILENAME = "config.json"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -188,10 +188,15 @@ def _load():
     return None, None, False
 
 
+@timing.span("config")
 def apply_installed_env():
     """Set every env var from the installed config file that the process lacks.
 
     Returns the names it set. Never raises. Logs names and reasons, never values."""
+    return _apply_installed_env()
+
+
+def _apply_installed_env():
     applied = []
     path, doc, trusted = _load()
     if doc is None:

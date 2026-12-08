@@ -41,6 +41,7 @@ Restart the ChatGPT desktop app, install `guardrails` from the Noma marketplace,
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint; events are posted to `<url>/codex/v1/hooks` with an API key, or `<url>/codex/v2/hooks` with the MDM ingestion certificate |
 | `NOMA_DRYRUN` | — | Print the payload instead of sending it |
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/codex-guardrails-debug.log` |
+| `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 
 The reported `username` is the signed-in ChatGPT account email, read from `$CODEX_HOME/auth.json` or, when `cli_auth_credentials_store` is `keyring`/`auto` in the user or system `config.toml`, from the OS credential store entry Codex writes (Linux only; on macOS and Windows keyring mode falls through to the next source). Without a ChatGPT login it falls back to the global `git config user.email`, then to the OS username.
 

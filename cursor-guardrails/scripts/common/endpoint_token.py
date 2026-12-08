@@ -37,7 +37,7 @@ import re
 import struct
 import sys
 
-from . import debug
+from . import debug, timing
 
 FORMAT = "noma-endpoint-token/v1"
 EXPIRES_PREFIX = "expires_at="
@@ -122,6 +122,7 @@ def _linux_machine_id():
     return ""
 
 
+@timing.span("credentials.endpoint_token")
 def read_token():
     """The token from the endpoint token file, or "" when the file is absent,
     malformed, expired, tampered, or wrapped for another device."""

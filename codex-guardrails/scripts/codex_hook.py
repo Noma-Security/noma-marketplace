@@ -13,6 +13,10 @@ import json
 import os
 import re
 import sys
+import time
+
+# Before the common import, so its cost counts as startup.
+STARTED = time.monotonic()
 
 try:
     import tomllib
@@ -20,20 +24,22 @@ except ImportError:  # Python < 3.11: the top-level line scan below is the fallb
     tomllib = None
 
 try:
-    from common import installed_config, credentials, debug, engine, transport
+    from common import installed_config, credentials, debug, engine, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, transport
+    from common import installed_config, credentials, debug, engine, timing, transport
 
 from codex_mcp_discovery import (
     CODEX_CONFIG_FILENAME, _codex_home, _read_doc, _system_config_path, collect_codex_artifacts,
 )
 
 NoLlmBaseUrl = engine.NoLlmBaseUrl
+timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.5"
+HOOK_VERSION = "2.8.6"
+timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
 DEBUG_LOG_FILENAME = "codex-guardrails-debug.log"
@@ -289,6 +295,7 @@ def _event_cwd(event):
     return cwd
 
 
+@timing.span("identity")
 def enrich(event):
     """username is the ChatGPT account email when logged in, else the global git
     user.email, else the OS username."""
@@ -298,11 +305,13 @@ def enrich(event):
     return engine.enrich_identity(event, username)
 
 
+@timing.span("inventory")
 def add_mcp_artifacts(event):
     """Attach a complete MCP inventory; omission preserves the cached inventory."""
     cwd = _event_cwd(event)
     home = os.environ.get("HOME") or os.path.expanduser("~")
     artifacts, complete = collect_codex_artifacts(home, cwd)
+    timing.mark("inventory_artifacts", len(artifacts))
     if complete:
         event["mcp_artifacts"] = artifacts
     else:
@@ -318,7 +327,8 @@ def main():
 
     raw = engine.read_stdin()
     try:
-        event = json.loads(raw)
+        with timing.span("stdin"):
+            event = json.loads(raw)
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         return 0
@@ -335,7 +345,9 @@ def main():
         debug.log("event UserPromptSubmit; building MCP inventory")
         event = add_mcp_artifacts(event)
 
-    payload = json.dumps(enrich(event), ensure_ascii=False, separators=(",", ":"))
+    event = enrich(event)
+    with timing.span("serialize"):
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
     if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
         return transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="")
     return transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH)

@@ -13,11 +13,12 @@ import sys
 import time
 import urllib.parse
 
-from . import debug, http_senders, installed_config
+from . import debug, http_senders, installed_config, timing
 
 TIMEOUT_SECONDS = 10
+MAX_ATTEMPTS = 2
 # Both attempts share one budget so they fit the 25s hook timeout the manifests set.
-BUDGET_SECONDS = 2 * TIMEOUT_SECONDS
+BUDGET_SECONDS = MAX_ATTEMPTS * TIMEOUT_SECONDS
 MIN_ATTEMPT_SECONDS = 1
 DEFAULT_API_URL = "https://api.noma.security"
 NOMA_DOMAIN = "noma.security"
@@ -86,7 +87,9 @@ def post(payload_str, api_key, api_url, hooks_path, scheme="Bearer", on_response
     elif override:
         debug.log("NOMA_HOOKS_PATH ignored: not a plain URL path")
     url = api_url.rstrip("/") + hooks_path
+    timing.mark("payload_bytes", len(payload_str.encode("utf-8", "replace")))
     if installed_config.env_value("NOMA_DRYRUN")[0]:
+        timing.header_value()
         debug.log("DRY-RUN would POST to " + url + " (" + str(len(payload_str)) + " bytes)")
         sys.stdout.write(payload_str + "\n")
         return 0
@@ -94,18 +97,23 @@ def post(payload_str, api_key, api_url, hooks_path, scheme="Bearer", on_response
     headers = {"Content-Type": "application/json",
                "x-noma-key": (scheme + " " + api_key) if scheme else api_key}
     fallback = http_senders.UrllibSender()
-    first = http_senders.native_sender() or fallback
+    with timing.span("sender_lookup"):
+        first = http_senders.native_sender() or fallback
     debug.log("POST " + str(len(payload_str)) + " bytes to " + url + " via " + first.name)
     budget = min(budget_seconds, BUDGET_SECONDS)
     deadline = time.monotonic() + budget
     client = first
-    attempts_left = 2
+    attempts_left = MAX_ATTEMPTS
     # Every attempt gets at most TIMEOUT_SECONDS and an equal share of the budget left for the attempts left.
     timeout = min(TIMEOUT_SECONDS, budget / attempts_left)
     while True:
         if timeout < MIN_ATTEMPT_SECONDS:
             debug.log("POST to " + url + " stopped: no time left in the budget")
             return 0
+        # A switch to urllib after NotSent is not a new attempt: nothing reached the backend.
+        timings = timing.header_value(attempt=MAX_ATTEMPTS - attempts_left + 1)
+        if timings:
+            headers[timing.HEADER] = timings
         try:
             status, body = client.send(url, headers, payload_str, timeout)
             break
