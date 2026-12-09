@@ -23,8 +23,6 @@ env/headers, or the raw stdin/payload.
 Stdlib only, no f-strings/annotations - runs on any python3.
 """
 
-import logging
-import logging.handlers
 import os
 import sys
 
@@ -34,6 +32,9 @@ _LOG_FILENAME = "guardrails-debug.log"  # generic default; plugins brand it via 
 
 # Each line: "2026-06-29 14:23:01,123 ERROR pid=1234 [hook.py:60] message"
 _FORMAT = "%(asctime)s %(levelname)s pid=%(process)d [%(noma_where)s] %(message)s"
+# logging.INFO and logging.ERROR, so a run without NOMA_DEBUG never imports logging (NOM-15648).
+_INFO = 20
+_ERROR = 40
 
 
 def enabled():
@@ -70,6 +71,8 @@ def _get_logger():
     if _LOGGER is not None and _LOGGER_PATH == path:
         return _LOGGER
 
+    # Here, not at the top: it is the costliest import of a hook run, and only NOMA_DEBUG needs it.
+    import logging.handlers
     logger = logging.getLogger("noma.guardrails")
     logger.setLevel(logging.DEBUG)
     logger.propagate = False  # isolated: never reaches the root logger / app output
@@ -117,7 +120,7 @@ def _write(level, msg):
 
 def log(msg):
     """Record an INFO breadcrumb."""
-    _write(logging.INFO, msg)
+    _write(_INFO, msg)
 
 
 def exc(context, e):
@@ -125,7 +128,7 @@ def exc(context, e):
 
     Type + message + the caller-supplied context only - so a secret that
     triggered the failure is never written. Keep ``context`` free of secrets."""
-    _write(logging.ERROR, context + ": " + type(e).__name__ + ": " + str(e))
+    _write(_ERROR, context + ": " + type(e).__name__ + ": " + str(e))
 
 
 def _reset():
@@ -133,6 +136,7 @@ def _reset():
     can be read/removed on every platform (Windows keeps the file open otherwise);
     the live hook never needs it (handlers close at process exit)."""
     global _LOGGER, _LOGGER_PATH
+    import logging
     logger = logging.getLogger("noma.guardrails")
     for handler in list(logger.handlers):
         try:
