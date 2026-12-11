@@ -20,7 +20,6 @@ import re
 import struct
 import sys
 import time
-import uuid
 
 from . import debug
 
@@ -201,7 +200,7 @@ def snapshot():
             snap["spans_ms"]["interpreter"] = interpreter
         snap.update(_state["marks"])
         snap.update({"os": os_name(), "python": "%d.%d.%d" % tuple(sys.version_info[:3]),
-                     "truncated": _state["truncated"], "request_id": uuid.uuid4().hex})
+                     "truncated": _state["truncated"], "request_id": os.urandom(16).hex()})
         return snap
     except Exception as e:
         debug.exc("timing snapshot", e)

@@ -38,7 +38,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.8"
+HOOK_VERSION = "2.8.9"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"

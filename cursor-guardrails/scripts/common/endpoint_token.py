@@ -30,8 +30,6 @@ no f-strings/annotations - runs on any python3.
 
 import base64
 import datetime
-import hashlib
-import hmac
 import os
 import re
 import struct
@@ -202,10 +200,14 @@ def _unwrap(body, device):
 # --- macOS and Linux: HMAC-SHA256 keystream + tag, keyed by the device id -----
 
 def derive_key(device):
+    import hashlib  # here, not at the top: it loads OpenSSL, which a hook without a token never needs
+    import hmac
     return hmac.new(FORMAT.encode("utf-8"), device.encode("utf-8"), hashlib.sha256).digest()
 
 
 def keystream(key, nonce, length):
+    import hashlib
+    import hmac
     out = b""
     block = 0
     while len(out) < length:
@@ -215,10 +217,13 @@ def keystream(key, nonce, length):
 
 
 def tag(key, nonce, ciphertext):
+    import hashlib
+    import hmac
     return hmac.new(key, b"tag" + nonce + ciphertext, hashlib.sha256).digest()
 
 
 def _hmac_unwrap(body, device):
+    import hmac
     if len(body) < _NONCE_LEN + _TAG_LEN + 1:
         return b""
     nonce = body[:_NONCE_LEN]

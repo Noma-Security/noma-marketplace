@@ -10,11 +10,9 @@ Stdlib only, no f-strings/annotations - runs on any python3.
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import urllib.parse
-import urllib.request
 
 from . import debug
 
@@ -48,6 +46,16 @@ def native_sender():
     entry (".", empty) would resolve against the agent's workspace. Linux takes only
     /usr/bin/curl: the MDM checks that curl's version as root, which cannot see a user's PATH,
     and an older curl drops the key header."""
+    sender = _curl_sender()
+    if sender is None or _proxy_lookup_needed():
+        try:
+            _urllib_request()  # here, inside transport's sender_lookup span, so the hook's timings count it
+        except Exception as e:
+            debug.exc("urllib.request import", e)
+    return sender
+
+
+def _curl_sender():
     plat = sys.platform  # via a local so static analysis doesn't prune branches
     if plat == "win32":
         binary = _windows_curl()
@@ -56,6 +64,7 @@ def native_sender():
         return CurlSender(SYSTEM_CURL, linux=plat.startswith("linux"))
     if plat.startswith("linux"):
         return None
+    import shutil  # only a Mac without /usr/bin/curl gets here
     path = os.pathsep.join(_absolute_path_entries())
     binary = shutil.which("curl", path=path) if path else None
     return CurlSender(binary) if binary else None
@@ -209,16 +218,62 @@ def _curl_proxy_args(url):
     """-x for the system proxy urllib would use (Windows registry / macOS settings), which
     curl ignores. curl reads the *_proxy env vars itself, credentials included; like
     urllib, any *_proxy setting means the system proxy is not consulted."""
-    if urllib.request.getproxies_environment():
+    if not _proxy_lookup_needed():
+        return []
+    request = _urllib_request()
+    if request.getproxies_environment():
         return []
     parts = urllib.parse.urlsplit(url)
-    proxy = urllib.request.getproxies().get(parts.scheme, "")
-    if not proxy or urllib.request.proxy_bypass(parts.hostname or ""):
+    proxy = request.getproxies().get(parts.scheme, "")
+    if not proxy or request.proxy_bypass(parts.hostname or ""):
         return []
     # curl speaks plain HTTP to the proxy; Python reports a bare Windows "host:port" as
     # https:// for https, which curl would read as TLS to the proxy.
     proxy_parts = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
     return ["-x", "http://" + proxy_parts.netloc.rpartition("@")[2]]
+
+
+def _proxy_lookup_needed():
+    """False only when urllib would find no proxy: no *_proxy env var, and none in the OS settings its
+    getproxies() reads. A failed OS check counts as a proxy, so urllib decides."""
+    if any(name[-6:].lower() == "_proxy" for name in os.environ):
+        return True
+    try:
+        return _system_proxy_set()
+    except Exception as e:
+        debug.exc("system proxy check", e)
+        return True
+
+
+def _system_proxy_set():
+    if sys.platform == "darwin":
+        import _scproxy
+        return bool(_scproxy._get_proxies())
+    if os.name == "nt":
+        return _windows_proxy_enabled()
+    return False
+
+
+def _windows_proxy_enabled():
+    """ProxyEnable as urllib's getproxies_registry reads it; a missing key or value means no proxy."""
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+    except FileNotFoundError:
+        return False
+    try:
+        return bool(winreg.QueryValueEx(key, "ProxyEnable")[0])
+    except FileNotFoundError:
+        return False
+    finally:
+        winreg.CloseKey(key)
+
+
+def _urllib_request():
+    """urllib.request on first use: it loads ssl, http.client and email, ~35 modules that a curl
+    send without a proxy never needs (NOM-15648)."""
+    import urllib.request
+    return urllib.request
 
 
 def _ca_file():
@@ -257,22 +312,23 @@ def _never_connected(connect_text):
         return False
 
 
-class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
-    """A 3xx becomes an HTTPError instead of a second request: urllib re-sends the request
-    headers, the x-noma-key credential among them, to wherever the redirect points, another
-    origin included. curl, without -L, never follows one either."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _urlopen(req, timeout):
+    request = _urllib_request()
+
+    class RefuseRedirects(request.HTTPRedirectHandler):
+        """A 3xx becomes an HTTPError instead of a second request: urllib re-sends the request
+        headers, the x-noma-key credential among them, to wherever the redirect points, another
+        origin included. curl, without -L, never follows one either."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     # Built per call, like urlopen's own opener, so proxy env vars set after import still apply.
-    handlers = [_RefuseRedirects]
+    handlers = [RefuseRedirects]
     context = _ca_context() if sys.platform.startswith("linux") else None
     if context is not None:
-        handlers.append(urllib.request.HTTPSHandler(context=context))
-    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+        handlers.append(request.HTTPSHandler(context=context))
+    return request.build_opener(*handlers).open(req, timeout=timeout)
 
 
 def _ca_context():
@@ -298,7 +354,7 @@ class UrllibSender(Sender):
     name = "urllib"
 
     def send(self, url, headers, body, timeout):
-        req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+        req = _urllib_request().Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
         resp = _urlopen(req, timeout)
         try:
             response_body = resp.read().decode("utf-8", "replace")

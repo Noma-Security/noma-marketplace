@@ -38,7 +38,7 @@ timing.start(STARTED)
 
 
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.3.11"
+HOOK_VERSION = "1.3.12"
 timing.mark("hook_version", HOOK_VERSION)
 # Kiro has one route: it takes the ingestion key (bare), or the per-endpoint JWT or MDM broker key (Bearer).
 HOOKS_PATH = "/kiro/v1/hooks"
