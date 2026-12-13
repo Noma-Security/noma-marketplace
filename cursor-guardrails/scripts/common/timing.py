@@ -35,8 +35,11 @@ MARK_STRING = re.compile(r"^[a-z0-9_.-]{0,64}\Z")
 MARK_LIMITS = {"payload_bytes": 1 << 30, "inventory_artifacts": 1000000}
 DEFAULT_MARK_LIMIT = 1000000
 RESERVED = ("v", "total_ms", "spans_ms", "os", "python", "truncated", "request_id", "attempt")
+# Image names (lowercase, no .exe) of what the hook commands start python from; any other parent is the agent itself.
+LAUNCHERS = ("powershell", "pwsh", "cmd", "uv", "sh", "bash", "dash", "zsh")
 
-_state = {"start": None, "spans": {}, "marks": {}, "truncated": False, "frozen": None, "entry": False}
+_state = {"start": None, "spans": {}, "marks": {}, "truncated": False, "frozen": None, "entry": False,
+          "created": None}
 
 
 def _now():
@@ -139,42 +142,97 @@ def os_name():
 def _process_age():
     """Seconds since the OS created this process, or None. Stdlib only; never raises."""
     try:
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-            kernel32 = ctypes.WinDLL("kernel32")  # own instance: no argtypes shared with other modules
-            created, exited, kernel, user, now = [wintypes.FILETIME() for _ in range(5)]
-            if not kernel32.GetProcessTimes(wintypes.HANDLE(-1), ctypes.byref(created), ctypes.byref(exited),
-                                            ctypes.byref(kernel), ctypes.byref(user)):  # -1: this process
-                return None
-            kernel32.GetSystemTimePreciseAsFileTime(ctypes.byref(now))  # same 100 ns UTC clock as created
-            ticks = [(t.dwHighDateTime << 32) | t.dwLowDateTime for t in (created, now)]
-            return (ticks[1] - ticks[0]) / 1e7
-        if sys.platform.startswith("linux"):
-            with open("/proc/self/stat") as f:
-                ticks = int(f.read().rsplit(")", 1)[1].split()[19])  # field 22 starttime: clock ticks since boot
-            with open("/proc/uptime") as f:
-                uptime = float(f.read().split()[0])
-            return uptime - ticks / float(os.sysconf("SC_CLK_TCK"))
-        if sys.platform == "darwin":
-            import ctypes
-            libc = ctypes.CDLL("/usr/lib/libc.dylib")
-            info = ctypes.create_string_buffer(648)  # sizeof(struct kinfo_proc)
-            size = ctypes.c_size_t(len(info))
-            mib = (ctypes.c_int * 4)(1, 14, 1, os.getpid())  # CTL_KERN, KERN_PROC, KERN_PROC_PID
-            if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0:
-                return None
-            sec, usec = struct.unpack_from("qi", info, 0)  # kp_proc.p_starttime is the first field
-            return time.time() - (sec + usec / 1e6)
+        started = _own_started()
+        return _os_now() - started
     except Exception as e:
         debug.exc("timing process age", e)
-    return None
+        return None
+
+
+def _own_started():
+    """This process's creation time from _started, read once; raises when it cannot be read."""
+    if _state["created"] is None:
+        _state["created"] = _started(os.getpid())[0]
+    return _state["created"]
+
+
+def _os_now():
+    """Now on the clock _started reads: since boot on Linux, the wall clock elsewhere."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        now = wintypes.FILETIME()
+        ctypes.WinDLL("kernel32").GetSystemTimePreciseAsFileTime(ctypes.byref(now))  # same 100 ns UTC clock as created
+        return ((now.dwHighDateTime << 32) | now.dwLowDateTime) / 1e7
+    if sys.platform.startswith("linux"):
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    return time.time()
+
+
+def _started(pid):
+    """(creation time of pid in seconds on an OS clock every process shares, its image name);
+    raises when it cannot be read. Stdlib only."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32")  # own instance: no restype shared with other modules
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = wintypes.HANDLE(kernel32.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle.value:
+            raise OSError("OpenProcess failed")
+        try:
+            created, exited, kernel, user = [wintypes.FILETIME() for _ in range(4)]
+            name = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(name))
+            if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user)):
+                raise OSError("GetProcessTimes failed")
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                raise OSError("QueryFullProcessImageNameW failed")
+            return ((created.dwHighDateTime << 32) | created.dwLowDateTime) / 1e7, name.value
+        finally:
+            kernel32.CloseHandle(handle)
+    if sys.platform.startswith("linux"):
+        with open("/proc/%d/stat" % pid) as f:
+            name, fields = f.read().split("(", 1)[1].rsplit(")", 1)
+        return int(fields.split()[19]) / float(os.sysconf("SC_CLK_TCK")), name  # field 22 starttime
+    if sys.platform == "darwin":
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libc.dylib")
+        info = ctypes.create_string_buffer(648)  # sizeof(struct kinfo_proc)
+        size = ctypes.c_size_t(len(info))
+        mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+        if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0 or not size.value:  # no such pid: 0 bytes
+            raise OSError("sysctl failed")
+        sec, usec = struct.unpack_from("qi", info, 0)  # kp_proc.p_starttime is the first field
+        return sec + usec / 1e6, info.raw[243:260].split(b"\0", 1)[0].decode("ascii", "replace")  # kp_proc.p_comm
+    raise OSError("unsupported platform")
+
+
+def _launcher_ms():
+    """ms from the OS creating the process that launched this python until it created this one,
+    or None: the parent is not one of LAUNCHERS (the agent started python itself, so the parent
+    is the long-lived agent), it cannot be read, or the value is implausible. Never raises."""
+    try:
+        parent_started, name = _started(os.getppid())
+        name = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if name.endswith(".exe"):
+            name = name[:-4]
+        if name not in LAUNCHERS:
+            return None
+        seconds = _own_started() - parent_started
+        # ponytail: one hop (powershell -> run_hook.cmd reports cmd only; walk up if that chain needs a
+        # number), and only the 60 s bound tells a launcher shell from a terminal the hook was run in.
+        return _ms(seconds) if 0 <= seconds <= 60 else None
+    except Exception as e:
+        debug.exc("timing launcher", e)
+        return None
 
 
 def _interpreter_ms(began):
     """ms from the OS creating this process until the clock started at began, or None when
-    unknown or implausible (a wall-clock jump). Launcher time before python (run_hook.sh, uv)
-    is a different process and not included."""
+    unknown or implausible (a wall-clock jump). Time before python exists is _launcher_ms."""
     age = _process_age()
     if age is None:
         return None
@@ -184,20 +242,24 @@ def _interpreter_ms(began):
 
 
 def snapshot():
-    """The decoded header: v, total_ms, spans_ms, the marks, os, python, truncated, request_id; None on failure."""
+    """The decoded header: v, total_ms, spans_ms, the marks, os, python, truncated, request_id; None on failure.
+    total_ms is the whole time before the POST: the clock since start() plus `interpreter` and
+    `launcher`, each only when known."""
     try:
-        interpreter = None
+        before = {}
         spans = _state["spans"]
-        if _state["entry"] and "interpreter" not in spans and len(spans) < MAX_SPANS - 1:
+        if _state["entry"] and "interpreter" not in spans and len(spans) < MAX_SPANS - 2:
             probe = _now()
-            interpreter = _interpreter_ms(_state["start"])
-            _add("interpreter_probe", _now() - probe)  # the probe's own cost, inside total_ms, even when it fails
+            before = {"interpreter": _interpreter_ms(_state["start"]), "launcher": _launcher_ms()}
+            _add("interpreter_probe", _now() - probe)  # the OS reads' own cost, inside total_ms, even when they fail
         now = _now()
         began = _state["start"] if _state["start"] is not None else now
         snap = {"v": VERSION, "total_ms": _ms(now - began),
                 "spans_ms": dict((name, _ms(seconds)) for name, seconds in spans.items())}
-        if interpreter is not None:
-            snap["spans_ms"]["interpreter"] = interpreter
+        for name, ms in before.items():
+            if ms is not None:
+                snap["spans_ms"][name] = ms
+                snap["total_ms"] = min(snap["total_ms"] + ms, MAX_MS)
         snap.update(_state["marks"])
         snap.update({"os": os_name(), "python": "%d.%d.%d" % tuple(sys.version_info[:3]),
                      "truncated": _state["truncated"], "request_id": os.urandom(16).hex()})
@@ -255,4 +317,5 @@ def header_value(attempt=1):
 
 def _reset():
     """Forget everything recorded; for tests (the live hook records once per process)."""
-    _state.update({"start": None, "spans": {}, "marks": {}, "truncated": False, "frozen": None, "entry": False})
+    _state.update({"start": None, "spans": {}, "marks": {}, "truncated": False, "frozen": None, "entry": False,
+                   "created": None})
