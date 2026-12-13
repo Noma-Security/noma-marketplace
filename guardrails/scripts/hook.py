@@ -40,12 +40,17 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.13"
+HOOK_VERSION = "2.10.14"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
 DEBUG_LOG_FILENAME = "claude-code-guardrails-debug.log"
 MAX_INSTRUCTIONS_BYTES = 256 * 1024
+# Claude Code kills a hook at the 25 s timeout hooks.json sets; the rest covers uv startup and exit.
+HOOK_BUDGET_SECONDS = 22
+SKILL_TOOL_NAME = "Skill"
+# The Skill call waits on hashing, which stops here and keeps only the folders it finished.
+SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
 # Branded before the import-time config load so its debug lines land in this hook's log.
 debug.set_log_filename(DEBUG_LOG_FILENAME)
 installed_config.apply_installed_env()
@@ -199,6 +204,23 @@ def event_model(event):
     return ""
 
 
+@timing.span("skill_fingerprints")
+def add_skill_fingerprints(event):
+    """Fingerprints of every folder the invoked skill may be; the malicious_skill policy matches on them."""
+    try:
+        # Imported here so every event other than a Skill call skips its load time.
+        import skill_resolution
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
+        fingerprints = skill_resolution.invoked_skill_fingerprints(event, home, deadline)
+    except Exception as e:
+        debug.exc("skill fingerprints", e)
+        return
+    debug.log("skill fingerprints: " + str(len(fingerprints)))
+    if fingerprints:
+        event["skill_content_fingerprints"] = fingerprints
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -237,6 +259,10 @@ def main():
         if content is not None:
             event["file_content"] = content
 
+    if (event is not None and event.get("hook_event_name") == "PreToolUse"
+            and event.get("tool_name") == SKILL_TOOL_NAME):
+        add_skill_fingerprints(event)
+
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
         # Augment the prompt event with the per-scope MCP inventory. The engine
         # degrades to the event alone if discovery turns up nothing.
@@ -256,9 +282,10 @@ def main():
         debug.log("stdin not valid JSON; forwarding verbatim (" + str(len(raw)) + " bytes)")
         payload_str = raw
 
+    budget = HOOK_BUDGET_SECONDS - (time.monotonic() - STARTED)
     if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
-        return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="")
-    return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH)
+        return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="", budget_seconds=budget)
+    return transport.post(payload_str, api_key, NOMA_API_URL, HOOKS_PATH, budget_seconds=budget)
 
 
 if __name__ == "__main__":
