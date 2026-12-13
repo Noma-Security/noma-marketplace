@@ -10,6 +10,9 @@ mdm_scripts/discover.py and both must agree on every constant below.
 The unwrapped token must look like a JWT - three base64url segments joined by
 dots. Anything else, including an ``sk-`` access token written by an older
 script, is rejected so the caller falls through to the next credential source.
+For a custom (self-hosted broker) hooks URL the script writes the broker key in
+the same format instead, with a far-future expiry, so ``read_token`` also
+accepts a valid broker key when the caller passes ``allow_broker_key``.
 
 File format (three lines)::
 
@@ -56,6 +59,8 @@ _IOREG_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]+)"')
 _MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 _ZERO_MACHINE_ID = "0" * 32
 _MAX_FILE_BYTES = 4096
+# The MDM script finds this name in the reader before it drops the certificate's broker key (NOM-15538).
+ACCEPTS_BROKER_KEY = True
 
 
 def token_path():
@@ -121,9 +126,10 @@ def _linux_machine_id():
 
 
 @timing.span("credentials.endpoint_token")
-def read_token():
+def read_token(allow_broker_key=False):
     """The token from the endpoint token file, or "" when the file is absent,
-    malformed, expired, tampered, or wrapped for another device."""
+    malformed, expired, tampered, or wrapped for another device. With
+    allow_broker_key (a custom hooks URL) a valid broker key is returned too."""
     path = token_path()
     try:
         with open(path, "rb") as handle:
@@ -153,11 +159,20 @@ def read_token():
         return ""
 
     token = _unwrap(body, device)
-    if not token or not _TOKEN_RE.match(token):
+    if not token or not _accepted(token, allow_broker_key):
         debug.log("endpoint token unwrap failed or malformed; ignoring")
         return ""
     debug.log("endpoint token resolved (expires " + expires_at.strftime(EXPIRES_LAYOUT) + ")")
     return token
+
+
+def _accepted(value, allow_broker_key):
+    if _TOKEN_RE.match(value):
+        return True
+    if not allow_broker_key:
+        return False
+    from . import credentials  # lazy: credentials imports this module
+    return credentials.valid_broker_key(value)
 
 
 def _utcnow():

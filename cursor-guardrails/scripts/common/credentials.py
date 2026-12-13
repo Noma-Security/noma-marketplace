@@ -498,10 +498,13 @@ def _is_custom_broker_url(api_url):
 
 
 def resolve_api_key(service=None, api_url=None):
-    """(key, key_scope): NOMA_API_KEY env wins, then the MDM broker key (only when
-    api_url is a custom non-Noma host), then the per-endpoint token, then the MDM
+    """(key, key_scope): NOMA_API_KEY env wins, then the per-endpoint token file, then
+    the MDM broker key (only when api_url is a custom non-Noma host), then the MDM
     ingestion key, then the OS credential store; ("", KeyScope.NONE) when nothing
-    resolves.
+    resolves. On a custom host the file may hold the broker key, and its scope is
+    BROKER_KEY; the key is user-provided, so the scope follows the host, never the
+    value's shape. The file comes first on every host: the MDM script writes it on
+    each run, so it holds the credential the admin rendered most recently.
 
     `service` is the credential-store key, supplied by the caller so this module
     stays generic (the guardrails hook passes "noma-guardrails"); without one the
@@ -521,15 +524,16 @@ def _resolve_api_key(service, api_url):
     if key:
         debug.log("API key resolved from NOMA_API_KEY env/settings")
         return key, KeyScope.ENV
+    custom_host = _is_custom_broker_url(api_url)
+    key = endpoint_token.read_token(allow_broker_key=custom_host)
+    if key:
+        return key, KeyScope.BROKER_KEY if custom_host else KeyScope.ENDPOINT_TOKEN
     cert_ingestion_key = None
-    if _is_custom_broker_url(api_url):
+    if custom_host:
         cert_ingestion_key, broker_key = resolve_mdm_cert_keys()
         if broker_key:
             debug.log("credential: MDM certificate broker key (custom NOMA_API_URL host)")
             return broker_key, KeyScope.BROKER_KEY
-    key = endpoint_token.read_token()
-    if key:
-        return key, KeyScope.ENDPOINT_TOKEN
     if cert_ingestion_key is None:
         cert_ingestion_key = resolve_ingestion_key()
     key = cert_ingestion_key
