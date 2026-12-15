@@ -118,30 +118,36 @@ def canonical_path(path, path_mod=os.path):
     return path_mod.normcase(path_mod.normpath(path))
 
 
+def gitdir_redirect(git_entry):
+    """The Git directory a .git file's gitdir: line points to (linked worktree, submodule), else None."""
+    if not os.path.isfile(git_entry):
+        return None
+    try:
+        with open(git_entry, "r") as handle:
+            value = handle.read(4097)
+    except Exception as e:
+        debug.exc("gitdir read " + str(git_entry), e)
+        return None
+    redirect = value.strip()
+    if len(value) > 4096 or not redirect.startswith("gitdir:"):
+        return None
+    git_dir = redirect[len("gitdir:"):].strip()
+    if git_dir == "":
+        return None
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.normpath(os.path.join(os.path.dirname(git_entry), git_dir))
+    return git_dir
+
+
 def git_repository_root(cwd):
     """Nearest Git root, resolving valid linked worktrees to the main checkout."""
     current = cwd
     while isinstance(current, str) and current != "":
         git_entry = os.path.join(current, ".git")
         if file_exists(git_entry):
-            if os.path.isdir(git_entry) or not os.path.isfile(git_entry):
+            git_dir = gitdir_redirect(git_entry)
+            if git_dir is None:
                 return current
-            try:
-                with open(git_entry, "r") as handle:
-                    value = handle.read(4097)
-            except Exception as e:
-                debug.exc("gitdir read " + str(git_entry), e)
-                return current
-            if len(value) > 4096:
-                return current
-            redirect = value.strip()
-            if not redirect.startswith("gitdir:"):
-                return current
-            git_dir = redirect[len("gitdir:"):].strip()
-            if git_dir == "":
-                return current
-            if not os.path.isabs(git_dir):
-                git_dir = os.path.normpath(os.path.join(current, git_dir))
             worktrees_dir = os.path.dirname(git_dir)
             main_git_dir = os.path.dirname(worktrees_dir)
             if os.path.basename(worktrees_dir) != "worktrees" \

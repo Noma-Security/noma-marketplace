@@ -40,7 +40,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.16"
+HOOK_VERSION = "2.10.17"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -51,6 +51,8 @@ HOOK_BUDGET_SECONDS = 22
 SKILL_TOOL_NAME = "Skill"
 # The Skill call waits on hashing, which stops here and keeps only the folders it finished.
 SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
+# Events that report the session's git remote URL, and the event key holding the directory it is read from.
+GIT_REMOTE_CWD_KEYS = {"UserPromptSubmit": "cwd", "CwdChanged": "new_cwd"}
 # Branded before the import-time config load so its debug lines land in this hook's log.
 debug.set_log_filename(DEBUG_LOG_FILENAME)
 installed_config.apply_installed_env()
@@ -257,6 +259,29 @@ def add_skill_fingerprints(event):
         event["skill_content_fingerprints"] = fingerprints
 
 
+@timing.span("git_remote")
+def add_git_remote_url(event, wsl):
+    """The session's git remote URL, which Noma stores on the session and on its later events."""
+    try:
+        # Imported here so every other event skips its load time.
+        from common import git_remote
+        cwd = event.get(GIT_REMOTE_CWD_KEYS[event.get("hook_event_name")]) or event.get("cwd")
+        if wsl is not None:
+            cwd = wsl.to_windows(cwd)
+            # An unknown distro maps a distro path to "": keep the session's URL rather than clear it.
+            if not cwd:
+                return
+        url = git_remote.remote_url(cwd)
+    except Exception as e:
+        debug.exc("git remote url", e)
+        return
+    debug.log("git remote url: " + ("unreadable" if url is None else "yes" if url else "no"))
+    # "" clears the session's URL when it leaves a repository; an absent field (an unreadable config, an error here,
+    # an HTTP hook) keeps it.
+    if url is not None:
+        event["git_remote_url"] = url
+
+
 def with_inventory(event, local, wsl):
     """The event plus the per-scope MCP inventory; the engine degrades to the event alone if discovery turns up
     nothing. A WSL event is discovered from the distro's files and reports their Linux paths. With the distro
@@ -327,6 +352,9 @@ def main():
     if (event is not None and wsl is None and event.get("hook_event_name") == "PreToolUse"
             and event.get("tool_name") == SKILL_TOOL_NAME):
         add_skill_fingerprints(event)
+
+    if event is not None and event.get("hook_event_name") in GIT_REMOTE_CWD_KEYS:
+        add_git_remote_url(event, wsl)
 
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
         payload = enrich(with_inventory(event, local, wsl))
