@@ -71,20 +71,47 @@ def _same_path(left, right):
     return engine.canonical_path(left, _PATH_CMP) == engine.canonical_path(right, _PATH_CMP)
 
 
-def _project_entry(projects, project_root):
-    """The projects[...] entry for one candidate root, or {} when absent."""
+def _unmapped(path):
+    return path
+
+
+def _wsl():
+    # Imported only for a WSL event, so a native event never loads it.
+    from common import wsl
+    return wsl
+
+
+def _key_names_root(key, project_root, to_local):
+    """True when a config key names project_root; a key mapped from a WSL distro is compared by wsl.names_directory."""
+    if not isinstance(key, str):
+        return False
+    if to_local is _unmapped:
+        return _same_path(key, project_root)
+    return _wsl().names_directory(to_local(key), project_root, _same_path)
+
+
+def _managed_paths(paths, to_local):
+    """The managed config paths to try; for a WSL event only the Windows ones."""
+    if to_local is _unmapped:
+        return paths
+    return _wsl().windows_paths(paths)
+
+
+def _project_entry(projects, project_root, to_local=_unmapped):
+    """The projects[...] entry for one candidate root, or {} when absent. to_local maps a key to the path
+    this process uses for the same directory (a WSL distro's /home/... keys, see common/wsl.py)."""
     entry = projects.get(project_root)
     if not engine.is_object(entry):
         # An exact-key miss does not mean the project is absent: on Windows
         # the key and the root spell the same directory differently (see _same_path).
         for project_key in projects:
-            if isinstance(project_key, str) and _same_path(project_key, project_root):
+            if _key_names_root(project_key, project_root, to_local):
                 entry = projects[project_key]
                 break
     return entry if engine.is_object(entry) else {}
 
 
-def _claude_json_candidates(home, project_root):
+def _claude_json_candidates(home, project_root, to_local=_unmapped):
     """User- and local-scope servers from ~/.claude.json.
 
     The file's top level holds unrelated, sensitive state (prompts, tokens,
@@ -102,18 +129,18 @@ def _claude_json_candidates(home, project_root):
     projects = doc.get("projects")
     if not engine.is_object(projects):
         projects = {}
-    entry = _project_entry(projects, project_root)
+    entry = _project_entry(projects, project_root, to_local)
     candidates.append(("local", "claude_json", path, mcp_utils.build_server_content(entry)))
     return candidates
 
 
-def _discover_plugins(home, project_root):
+def _discover_plugins(home, project_root, to_local=_unmapped):
     """Installed-plugin artifacts (from the registry) plus marketplace-declared
     servers (from the plugins tree)."""
-    return _discover_registry_plugins(home, project_root) + _discover_marketplaces(home)
+    return _discover_registry_plugins(home, project_root, to_local) + _discover_marketplaces(home, to_local)
 
 
-def _discover_registry_plugins(home, project_root):
+def _discover_registry_plugins(home, project_root, to_local=_unmapped):
     """One set of artifacts per installed plugin active for this project."""
     out = []
     registry = engine.read_json(os.path.join(home, ".claude", "plugins", "installed_plugins.json"))
@@ -130,11 +157,12 @@ def _discover_registry_plugins(home, project_root):
             # A "local"-scoped install applies only to its own project.
             if install.get("scope") == "local":
                 project_path = install.get("projectPath")
-                if not (isinstance(project_path, str) and _same_path(project_path, project_root)):
+                if not _key_names_root(project_path, project_root, to_local):
                     continue
             install_path = install.get("installPath")
             if not isinstance(install_path, str) or install_path == "":
                 continue
+            install_path = to_local(install_path)
             # The manifest's inline mcpServers (claude_plugin_json) plus any
             # folder-discovered {mcp,.mcp}.json (claude_mcp_json), tagged with the
             # plugin's name + version.
@@ -143,7 +171,7 @@ def _discover_registry_plugins(home, project_root):
     return out
 
 
-def _discover_marketplaces(home):
+def _discover_marketplaces(home, to_local=_unmapped):
     """Marketplace-declared servers (claude_marketplace_json) from the marketplaces
     Claude Code records in known_marketplaces.json. Walking the plugins tree instead
     took seconds per prompt on large Windows trees, so it is only the fallback for a
@@ -156,7 +184,7 @@ def _discover_marketplaces(home):
     # too, and the resulting empty mcp_artifacts would clear the backend's
     # cached inventory (empty-on-prompt means "no servers configured").
     try:
-        roots = _known_marketplace_roots(plugins_root)
+        roots = _known_marketplace_roots(plugins_root, to_local)
         if roots is None:
             debug.log("known_marketplaces.json unreadable or unrecognized; walking " + plugins_root)
             roots = [os.path.dirname(found) for found in mcp_utils.manifest_dirs(plugins_root, _CLAUDE_PLUGIN_DIR)]
@@ -169,7 +197,7 @@ def _discover_marketplaces(home):
     return out
 
 
-def _known_marketplace_roots(plugins_root):
+def _known_marketplace_roots(plugins_root, to_local=_unmapped):
     """Each marketplace's installLocation from known_marketplaces.json, or None when the
     file is missing, not an object, or lists marketplaces none of which has a usable
     installLocation (an internal Claude Code file whose shape may change). Network
@@ -178,13 +206,18 @@ def _known_marketplace_roots(plugins_root):
     if not engine.is_object(known):
         return None
     roots = []
+    distro_roots = set()
     for entry in known.values():
         location = entry.get("installLocation") if engine.is_object(entry) else None
         if isinstance(location, str) and location != "":
-            roots.append(location)
+            root = to_local(location)
+            roots.append(root)
+            # A WSL distro path maps to the distro's own share, which every other read here uses: not a remote share.
+            if to_local is not _unmapped and _wsl().is_distro_path(location):
+                distro_roots.add(root)
     if known and not roots:
         return None
-    return [root for root in roots if _readable_marketplace_root(root, plugins_root)]
+    return [root for root in roots if root in distro_roots or _readable_marketplace_root(root, plugins_root)]
 
 
 def _readable_marketplace_root(root, plugins_root):
@@ -200,7 +233,16 @@ def _inside(path, parent):
     return path == parent or path.startswith(parent.rstrip(_PATH_CMP.sep) + _PATH_CMP.sep)
 
 
-def discover_claude_code(home, cwd):
+def project_root(cwd, to_local=_unmapped):
+    """The project root for cwd: the git root (the main checkout's for a linked worktree), else cwd itself."""
+    root = engine.git_repository_root(cwd) or cwd
+    # A distro worktree's gitdir is a Linux path, which Python 3.12 and older on Windows treat as absolute.
+    if to_local is not _unmapped and root.startswith("/") and not cwd.startswith("/"):
+        root = to_local(root) or cwd
+    return root
+
+
+def discover_claude_code(home, cwd, to_local=_unmapped):
     """Return (scope, kind, path, content) MCP candidates for Claude Code.
 
     One candidate per known config location; the engine later drops any whose
@@ -215,23 +257,23 @@ def discover_claude_code(home, cwd):
       remote       : server-pushed ~/.claude/remote-settings.json
     """
     with timing.span("inventory.project"):
-        root = engine.git_repository_root(cwd) or cwd
+        root = project_root(cwd, to_local)
     if root != cwd:
         debug.log("discovery: project root " + str(root) + " (cwd " + str(cwd) + ")")
 
     candidates = []
     # ~/.claude.json also holds the per-project ("local") servers; it is read once, so it counts as user.
     with timing.span("inventory.user"):
-        candidates.extend(_claude_json_candidates(home, root))
+        candidates.extend(_claude_json_candidates(home, root, to_local))
         candidates.extend(mcp_utils.mcp_file_candidates("user", "claude_mcp_json", os.path.join(home, ".claude")))
     with timing.span("inventory.project"):
         candidates.extend(mcp_utils.mcp_file_candidates("project", "claude_mcp_json", root))
     with timing.span("inventory.plugins"):
-        candidates.extend(_discover_plugins(home, root))
+        candidates.extend(_discover_plugins(home, root, to_local))
 
     with timing.span("inventory.managed"):
         # Managed MCP config (enterprise-deployed); first existing path wins.
-        managed_mcp = _first_existing(MANAGED_MCP_PATHS)
+        managed_mcp = _first_existing(_managed_paths(MANAGED_MCP_PATHS, to_local))
         if managed_mcp:
             candidates.append(("managed", "claude_managed_mcp_json", managed_mcp,
                                mcp_utils.build_server_content(engine.read_json(managed_mcp))))
@@ -243,7 +285,7 @@ def discover_claude_code(home, cwd):
         candidates.append(("remote", "claude_settings_json", remote_settings,
                            mcp_utils.build_server_content(engine.read_json(remote_settings))))
 
-        managed_settings = _first_existing(MANAGED_SETTINGS_PATHS)
+        managed_settings = _first_existing(_managed_paths(MANAGED_SETTINGS_PATHS, to_local))
         if managed_settings:
             candidates.append(("managed", "claude_settings_json", managed_settings,
                                mcp_utils.build_server_content(engine.read_json(managed_settings))))

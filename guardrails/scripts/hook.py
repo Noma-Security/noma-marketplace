@@ -40,7 +40,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.14"
+HOOK_VERSION = "2.10.15"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -66,6 +66,8 @@ LLM_BASE_URL_VARS = (
     ("CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_BASE_URL"),
 )
 ENV_TRUTHY = ("1", "true", "yes", "on")
+# Claude Code reads a settings file whole; a larger one is not a settings file.
+SETTINGS_MAX_BYTES = 1024 * 1024
 # Anthropic's own API host. The Claude desktop app sets ANTHROPIC_BASE_URL to it, so it is the default endpoint.
 DEFAULT_LLM_HOST = "api.anthropic.com"
 
@@ -112,12 +114,46 @@ def llm_base_url(env=None):
     return url
 
 
+def _settings_env(path):
+    """(the settings file's string env values, whether the file was read); an absent file reads as an empty env."""
+    if not path:
+        return {}, False
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return {}, True
+    except OSError as e:
+        debug.exc("settings " + path, e)
+        return {}, False
+    doc = engine.read_json(path, SETTINGS_MAX_BYTES)
+    if not engine.is_object(doc):
+        return {}, False
+    env = doc.get("env")
+    if not engine.is_object(env):
+        return {}, True
+    return {key: value for key, value in env.items() if isinstance(key, str) and isinstance(value, str)}, True
+
+
+def wsl_llm_base_url(wsl, local_cwd):
+    """llm_base_url for Claude Code inside WSL: its environment never reaches this Windows process, so the base URL
+    comes from the env blocks of its settings files, in Claude Code's precedence. A shell export is not seen.
+    NOT_RESOLVED instead of DEFAULT when a settings file could not be read."""
+    import wsl_hook
+    env, unread = {}, False
+    for path in wsl_hook.settings_files(wsl, local_cwd):
+        values, read = _settings_env(path)
+        env.update(values)
+        unread = unread or not read
+    url = llm_base_url(env)
+    return NoLlmBaseUrl.NOT_RESOLVED if unread and url is NoLlmBaseUrl.DEFAULT else url
+
+
 @timing.span("identity")
 def enrich(payload):
     """Add hostname/username to the payload dict (best-effort, never raises).
 
     username is the Claude account email when the user is logged in, else the
-    OS username."""
+    OS username. A WSL session takes the Windows user's identity too."""
     return engine.enrich_identity(payload, account_email() or credentials.current_user())
 
 
@@ -221,6 +257,22 @@ def add_skill_fingerprints(event):
         event["skill_content_fingerprints"] = fingerprints
 
 
+def with_inventory(event, local, wsl):
+    """The event plus the per-scope MCP inventory; the engine degrades to the event alone if discovery turns up
+    nothing. A WSL event is discovered from the distro's files and reports their Linux paths. With the distro
+    unknown, or its user's home unknown or unreadable, it sends no inventory, which the backend reads as "config
+    unknown"; an empty one would claim no servers are configured."""
+    debug.log("event UserPromptSubmit; building MCP inventory")
+    if wsl is None:
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        payload = engine.build_payload(event, discover_claude_code, home, os.getcwd())
+    else:
+        import wsl_hook
+        payload = wsl_hook.with_inventory(event, local, wsl)
+    debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
+    return payload
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -239,7 +291,6 @@ def main():
         if isinstance(parsed, dict):
             event = parsed
             event["hook_version"] = HOOK_VERSION
-            engine.add_llm_base_url(event, llm_base_url)
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         event = None
@@ -249,27 +300,36 @@ def main():
         debug.log("event " + str(event.get("hook_event_name")) + " from Cursor; skipped")
         return 0
 
-    model = event_model(event) if event is not None else ""
+    wsl, local = None, event
+    # Only Windows Python receives events from Claude Code inside WSL, so other platforms never load the WSL code.
+    if event is not None and sys.platform == "win32":
+        import wsl_hook
+        wsl = wsl_hook.detect(event)
+        if wsl is not None:
+            local = wsl_hook.local_view(event, wsl)
+    if event is not None:
+        if wsl is None:
+            engine.add_llm_base_url(event, llm_base_url)
+        else:
+            engine.add_llm_base_url(event, lambda: wsl_llm_base_url(wsl, local.get("cwd")))
+
+    model = event_model(local) if event is not None else ""
     if model:
         event["model"] = model
 
     if (event is not None and event.get("hook_event_name") == "InstructionsLoaded"
             and event.get("file_content") is None):
-        content = engine.read_text_file(event.get("file_path"), MAX_INSTRUCTIONS_BYTES)
+        content = engine.read_text_file(local.get("file_path"), MAX_INSTRUCTIONS_BYTES)
         if content is not None:
             event["file_content"] = content
 
-    if (event is not None and event.get("hook_event_name") == "PreToolUse"
+    # The resolver reads the Windows user's skill folders, never a WSL distro's, so a WSL event carries none.
+    if (event is not None and wsl is None and event.get("hook_event_name") == "PreToolUse"
             and event.get("tool_name") == SKILL_TOOL_NAME):
         add_skill_fingerprints(event)
 
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
-        # Augment the prompt event with the per-scope MCP inventory. The engine
-        # degrades to the event alone if discovery turns up nothing.
-        debug.log("event UserPromptSubmit; building MCP inventory")
-        home = os.environ.get("HOME") or os.path.expanduser("~")
-        payload = enrich(engine.build_payload(event, discover_claude_code, home, os.getcwd()))
-        debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
+        payload = enrich(with_inventory(event, local, wsl))
         with timing.span("serialize"):
             payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     elif event is not None:
