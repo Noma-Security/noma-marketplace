@@ -37,6 +37,9 @@ DEFAULT_MARK_LIMIT = 1000000
 RESERVED = ("v", "total_ms", "spans_ms", "os", "python", "truncated", "request_id", "attempt")
 # Image names (lowercase, no .exe) of what the hook commands start python from; any other parent is the agent itself.
 LAUNCHERS = ("powershell", "pwsh", "cmd", "uv", "sh", "bash", "dash", "zsh")
+# Launchers followed above python's parent: Git Bash alone is two bash.exe, and a command that starts a shell
+# of its own (the MDM PowerShell wrapper, run_hook.cmd) adds one.
+MAX_AGENT_SHELL_HOPS = 4
 
 _state = {"start": None, "spans": {}, "marks": {}, "truncated": False, "frozen": None, "entry": False,
           "created": None}
@@ -198,15 +201,51 @@ def _started(pid):
             name, fields = f.read().split("(", 1)[1].rsplit(")", 1)
         return int(fields.split()[19]) / float(os.sysconf("SC_CLK_TCK")), name  # field 22 starttime
     if sys.platform == "darwin":
-        import ctypes
-        libc = ctypes.CDLL("/usr/lib/libc.dylib")
-        info = ctypes.create_string_buffer(648)  # sizeof(struct kinfo_proc)
-        size = ctypes.c_size_t(len(info))
-        mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
-        if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0 or not size.value:  # no such pid: 0 bytes
-            raise OSError("sysctl failed")
+        info = _darwin_kinfo_proc(pid)
         sec, usec = struct.unpack_from("qi", info, 0)  # kp_proc.p_starttime is the first field
         return sec + usec / 1e6, info.raw[243:260].split(b"\0", 1)[0].decode("ascii", "replace")  # kp_proc.p_comm
+    raise OSError("unsupported platform")
+
+
+def _darwin_kinfo_proc(pid):
+    """struct kinfo_proc of pid; raises when there is no such process."""
+    import ctypes
+    libc = ctypes.CDLL("/usr/lib/libc.dylib")
+    info = ctypes.create_string_buffer(648)  # sizeof(struct kinfo_proc)
+    size = ctypes.c_size_t(len(info))
+    mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN, KERN_PROC, KERN_PROC_PID
+    if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0 or not size.value:  # no such pid: 0 bytes
+        raise OSError("sysctl failed")
+    return info
+
+
+def _parent_pid(pid):
+    """The pid the OS recorded as the creator of pid; raises when it cannot be read. That process may have
+    exited and its pid may belong to another one by now: the caller checks the creation times."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = wintypes.HANDLE(kernel32.OpenProcess(0x1000, False, pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle.value:
+            raise OSError("OpenProcess failed")
+        try:
+            # PROCESS_BASIC_INFORMATION is six pointer-sized fields; the last is InheritedFromUniqueProcessId.
+            info = (ctypes.c_void_p * 6)()
+            query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+            query.argtypes = [wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+            query.restype = ctypes.c_long
+            if query(handle, 0, ctypes.byref(info), ctypes.sizeof(info), None) != 0:
+                raise OSError("NtQueryInformationProcess failed")
+            return info[5] or 0
+        finally:
+            kernel32.CloseHandle(handle)
+    if sys.platform.startswith("linux"):
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[1])  # field 4 ppid
+    if sys.platform == "darwin":
+        return struct.unpack_from("i", _darwin_kinfo_proc(pid), 560)[0]  # kp_eproc.e_ppid
     raise OSError("unsupported platform")
 
 
@@ -216,17 +255,48 @@ def _launcher_ms():
     is the long-lived agent), it cannot be read, or the value is implausible. Never raises."""
     try:
         parent_started, name = _started(os.getppid())
-        name = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if name.endswith(".exe"):
-            name = name[:-4]
-        if name not in LAUNCHERS:
+        if _image(name) not in LAUNCHERS:
             return None
         seconds = _own_started() - parent_started
-        # ponytail: one hop (powershell -> run_hook.cmd reports cmd only; walk up if that chain needs a
-        # number), and only the 60 s bound tells a launcher shell from a terminal the hook was run in.
+        # ponytail: the last hop only (_agent_shell_ms has the launchers above it), and only the 60 s bound
+        # tells a launcher shell from a terminal the hook was run in.
         return _ms(seconds) if 0 <= seconds <= 60 else None
     except Exception as e:
         debug.exc("timing launcher", e)
+        return None
+
+
+def _image(name):
+    """An image name as LAUNCHERS lists it: no directory, lowercase, no .exe."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _agent_shell_ms():
+    """ms from the OS creating the first launcher the agent started until it created the launcher that started
+    this python, or None: python's parent is not a launcher, or nothing above it is one. With the agent running
+    the hook command in a shell and the command starting one of its own (Claude Code on Windows: Git Bash, then
+    the MDM PowerShell wrapper), this is the agent's shell; `launcher` stays the last hop. Never raises."""
+    try:
+        pid = os.getppid()
+        launched, name = _started(pid)
+        if _image(name) not in LAUNCHERS:
+            return None
+        first = launched
+        for _ in range(MAX_AGENT_SHELL_HOPS):
+            try:
+                pid = _parent_pid(pid)
+                started, name = _started(pid)
+            except Exception:  # the chain ends at a process this user may not read, the agent's included
+                break
+            # A recorded parent may be gone and its pid reused: only a launcher created before its child, and
+            # not long before, belongs to this chain.
+            if _image(name) not in LAUNCHERS or not 0 <= first - started <= 60:
+                break
+            first = started
+        return _ms(launched - first) if first < launched else None
+    except Exception as e:
+        debug.exc("timing agent shell", e)
         return None
 
 
@@ -243,14 +313,16 @@ def _interpreter_ms(began):
 
 def snapshot():
     """The decoded header: v, total_ms, spans_ms, the marks, os, python, truncated, request_id; None on failure.
-    total_ms is the whole time before the POST: the clock since start() plus `interpreter` and
-    `launcher`, each only when known."""
+    total_ms is the whole time before the POST: the clock since start() plus `interpreter`,
+    `launcher` and `agent_shell`, each only when known."""
     try:
         before = {}
         spans = _state["spans"]
-        if _state["entry"] and "interpreter" not in spans and len(spans) < MAX_SPANS - 2:
+        if _state["entry"] and "interpreter" not in spans and len(spans) < MAX_SPANS - 3:
             probe = _now()
-            before = {"interpreter": _interpreter_ms(_state["start"]), "launcher": _launcher_ms()}
+            launcher = _launcher_ms()
+            before = {"interpreter": _interpreter_ms(_state["start"]), "launcher": launcher,
+                      "agent_shell": None if launcher is None else _agent_shell_ms()}
             _add("interpreter_probe", _now() - probe)  # the OS reads' own cost, inside total_ms, even when they fail
         now = _now()
         began = _state["start"] if _state["start"] is not None else now
