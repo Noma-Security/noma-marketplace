@@ -28,6 +28,7 @@ CREATE_NO_WINDOW = 0x08000000
 # header, so the key never leaves. `-K` reads `header = "..."` lines on every curl version.
 HEADER_FILE_MIN_CURL = (7, 55)
 VERSION_PROBE_SECONDS = 5
+_INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 _header_file_support = {}
 
 
@@ -47,7 +48,7 @@ def native_sender():
     /usr/bin/curl: the MDM checks that curl's version as root, which cannot see a user's PATH,
     and an older curl drops the key header."""
     sender = _curl_sender()
-    if sender is None or _proxy_lookup_needed():
+    if sender is None or (_proxy_lookup_needed() and not _reads_registry_proxy()):
         try:
             _urllib_request()  # here, inside transport's sender_lookup span, so the hook's timings count it
         except Exception as e:
@@ -220,12 +221,23 @@ def _curl_proxy_args(url):
     urllib, any *_proxy setting means the system proxy is not consulted."""
     if not _proxy_lookup_needed():
         return []
+    parts = urllib.parse.urlsplit(url)
+    if _reads_registry_proxy():
+        try:
+            return _proxy_args(_windows_registry_proxy(parts.scheme, parts.hostname or ""))
+        except Exception as e:
+            debug.exc("registry proxy read", e)
     request = _urllib_request()
     if request.getproxies_environment():
         return []
-    parts = urllib.parse.urlsplit(url)
     proxy = request.getproxies().get(parts.scheme, "")
     if not proxy or request.proxy_bypass(parts.hostname or ""):
+        return []
+    return _proxy_args(proxy)
+
+
+def _proxy_args(proxy):
+    if not proxy:
         return []
     # curl speaks plain HTTP to the proxy; Python reports a bare Windows "host:port" as
     # https:// for https, which curl would read as TLS to the proxy.
@@ -236,13 +248,24 @@ def _curl_proxy_args(url):
 def _proxy_lookup_needed():
     """False only when urllib would find no proxy: no *_proxy env var, and none in the OS settings its
     getproxies() reads. A failed OS check counts as a proxy, so urllib decides."""
-    if any(name[-6:].lower() == "_proxy" for name in os.environ):
+    if _proxy_env_set():
         return True
     try:
         return _system_proxy_set()
     except Exception as e:
         debug.exc("system proxy check", e)
         return True
+
+
+def _proxy_env_set():
+    return any(name[-6:].lower() == "_proxy" for name in os.environ)
+
+
+def _reads_registry_proxy():
+    """True when _windows_registry_proxy gives what urllib would: Windows, no *_proxy env var (urllib would
+    use those instead), and Python 3.13+, whose every release has the bypass rules ported here (older patch
+    releases resolve the host through DNS first)."""
+    return os.name == "nt" and sys.version_info >= (3, 13) and not _proxy_env_set()
 
 
 def _system_proxy_set():
@@ -258,7 +281,7 @@ def _windows_proxy_enabled():
     """ProxyEnable as urllib's getproxies_registry reads it; a missing key or value means no proxy."""
     import winreg
     try:
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS)
     except FileNotFoundError:
         return False
     try:
@@ -267,6 +290,70 @@ def _windows_proxy_enabled():
         return False
     finally:
         winreg.CloseKey(key)
+
+
+def _windows_registry_proxy(scheme, host):
+    """The proxy urllib's getproxies_registry() gives for scheme, or "" when there is none or its
+    proxy_bypass_registry() bypasses host: the same reads, without loading urllib.request (~170 ms, NOM-15936)."""
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INTERNET_SETTINGS)
+    except OSError:
+        return ""
+    try:
+        try:
+            if not winreg.QueryValueEx(key, "ProxyEnable")[0]:
+                return ""
+            proxy = _registry_proxies(str(winreg.QueryValueEx(key, "ProxyServer")[0])).get(scheme, "")
+        except (OSError, ValueError, TypeError):
+            return ""
+        try:
+            override = str(winreg.QueryValueEx(key, "ProxyOverride")[0])
+        except OSError:
+            return proxy
+        return "" if override and _registry_bypassed(host, override) else proxy
+    finally:
+        winreg.CloseKey(key)
+
+
+def _registry_proxies(server):
+    """urllib's getproxies_registry() parse of ProxyServer, unchanged since 3.6: a bad entry keeps the
+    ones before it."""
+    proxies = {}
+    try:
+        if "=" not in server and ";" not in server:
+            server = "http={0};https={0};ftp={0}".format(server)
+        for entry in server.split(";"):
+            protocol, address = entry.split("=", 1)
+            if not re.match("(?:[^/:]+)://", address):
+                if protocol in ("http", "https", "ftp"):
+                    address = "http://" + address
+                elif protocol == "socks":
+                    address = "socks://" + address
+            proxies[protocol] = address
+        if proxies.get("socks"):
+            address = re.sub(r"^socks://", "socks4://", proxies["socks"])
+            proxies["http"] = proxies.get("http") or address
+            proxies["https"] = proxies.get("https") or address
+    except (ValueError, TypeError):
+        pass
+    return proxies
+
+
+def _registry_bypassed(host, override):
+    """urllib's _proxy_bypass_winreg_override() (3.13+): ";"-separated globs, "<local>" for dotless hosts."""
+    import fnmatch
+    match = re.match(r"(.*):([0-9]*)\Z", host, re.DOTALL)
+    if match:
+        host = match.group(1)
+    for pattern in override.split(";"):
+        pattern = pattern.strip()
+        if pattern == "<local>":
+            if "." not in host:
+                return True
+        elif fnmatch.fnmatch(host, pattern):
+            return True
+    return False
 
 
 def _urllib_request():
