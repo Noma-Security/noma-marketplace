@@ -40,7 +40,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.17"
+HOOK_VERSION = "2.10.18"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -242,21 +242,34 @@ def event_model(event):
     return ""
 
 
+def invokes_skill(event):
+    """A model Skill call, or a prompt typed as "/name args", which loads each skill it starts with."""
+    hook_event_name = event.get("hook_event_name")
+    if hook_event_name == "PreToolUse":
+        return event.get("tool_name") == SKILL_TOOL_NAME
+    prompt = event.get("prompt")
+    return hook_event_name == "UserPromptSubmit" and isinstance(prompt, str) and prompt.startswith("/")
+
+
 @timing.span("skill_fingerprints")
 def add_skill_fingerprints(event):
-    """Fingerprints of every folder the invoked skill may be; the malicious_skill policy matches on them."""
+    """Fingerprints of every folder each invoked skill may be; the malicious_skill policy matches on them."""
     try:
         # Imported here so every event other than a Skill call skips its load time.
         import skill_resolution
         home = os.environ.get("HOME") or os.path.expanduser("~")
         deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
-        fingerprints = skill_resolution.invoked_skill_fingerprints(event, home, deadline)
+        if event.get("hook_event_name") == "UserPromptSubmit":
+            field, value = "invoked_skills", skill_resolution.typed_skills(event, home, deadline)
+        else:
+            fingerprints = skill_resolution.invoked_skill_fingerprints(event, home, deadline)
+            field, value = "skill_content_fingerprints", fingerprints
     except Exception as e:
         debug.exc("skill fingerprints", e)
         return
-    debug.log("skill fingerprints: " + str(len(fingerprints)))
-    if fingerprints:
-        event["skill_content_fingerprints"] = fingerprints
+    debug.log("skill fingerprints: " + str(len(value)) + " " + field)
+    if value:
+        event[field] = value
 
 
 @timing.span("git_remote")
@@ -349,8 +362,7 @@ def main():
             event["file_content"] = content
 
     # The resolver reads the Windows user's skill folders, never a WSL distro's, so a WSL event carries none.
-    if (event is not None and wsl is None and event.get("hook_event_name") == "PreToolUse"
-            and event.get("tool_name") == SKILL_TOOL_NAME):
+    if event is not None and wsl is None and invokes_skill(event):
         add_skill_fingerprints(event)
 
     if event is not None and event.get("hook_event_name") in GIT_REMOTE_CWD_KEYS:
