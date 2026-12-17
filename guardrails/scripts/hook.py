@@ -16,6 +16,7 @@ Stdlib only, no f-strings/annotations - runs on any python3 (the vendored
 common package carries the same constraint; see common/).
 """
 
+import collections
 import json
 import os
 import re
@@ -31,7 +32,7 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from common import installed_config, engine, credentials, transport, debug, redaction, timing
 
-from mcp_discovery import discover_claude_code
+from mcp_discovery import MANAGED_SETTINGS_PATHS, discover_claude_code
 
 NoLlmBaseUrl = engine.NoLlmBaseUrl
 timing.start(STARTED)
@@ -40,7 +41,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.21"
+HOOK_VERSION = "2.10.22"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -116,8 +117,8 @@ def llm_base_url(env=None):
     return url
 
 
-def _settings_env(path):
-    """(the settings file's string env values, whether the file was read); an absent file reads as an empty env."""
+def _settings_doc(path):
+    """(the settings file's object, whether the file was read); an absent file reads as an empty object."""
     if not path:
         return {}, False
     try:
@@ -130,10 +131,79 @@ def _settings_env(path):
     doc = engine.read_json(path, SETTINGS_MAX_BYTES)
     if not engine.is_object(doc):
         return {}, False
+    return doc, True
+
+
+def _settings_env(path):
+    """(the settings file's string env values, whether the file was read); an absent file reads as an empty env."""
+    doc, read = _settings_doc(path)
     env = doc.get("env")
     if not engine.is_object(env):
-        return {}, True
+        return {}, read
     return {key: value for key, value in env.items() if isinstance(key, str) and isinstance(value, str)}, True
+
+
+def settings_files(cwd):
+    """(Claude Code's settings files for a session in cwd: user, server-pushed, project, local project, managed;
+    {project file: the folders its "/" Read rules start from}). Claude Code 2.1.310 read the session folder's two
+    project files and, from any folder of a repository, the local file of its root (the main checkout's for a linked
+    worktree), with that file's "/" rules starting from the session folder. A file that is a user or managed file as
+    well, as in a session in the home folder, is no project file: unread, it has to send no file."""
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
+    user = [os.path.join(config_dir, "settings.json"), os.path.join(config_dir, "remote-settings.json")]
+    managed_files = []
+    for managed in MANAGED_SETTINGS_PATHS:
+        drop_in = os.path.join(os.path.dirname(managed), "managed-settings.d")
+        try:
+            names = sorted(name for name in os.listdir(drop_in) if name.lower().endswith(".json"))
+        except OSError:
+            names = []
+        managed_files += [managed] + [os.path.join(drop_in, name) for name in names]
+    if os.name == "nt":
+        import wsl_hook
+        managed_files += wsl_hook.windows_managed_settings_files()
+    roots = [root for root in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd) if root]
+    project = project_settings_files(roots)
+    for root in roots:
+        repository = engine.git_repository_root(root)
+        if repository:
+            project.setdefault(os.path.join(repository, ".claude", "settings.local.json"), roots)
+    taken = {engine.canonical_path(path) for path in user + managed_files}
+    for path in [path for path in project if engine.canonical_path(path) in taken]:
+        del project[path]
+    return user + list(project) + managed_files, project
+
+
+def project_settings_files(roots):
+    """{settings file of a project root: [the root]}, in Claude Code's order."""
+    return collections.OrderedDict((os.path.join(root, ".claude", name), [root])
+                                   for root in roots if root for name in ("settings.json", "settings.local.json"))
+
+
+def read_deny_rules(paths, project_files):
+    """(pattern, project root or None) of each Read deny rule in the settings files, "" for a bare Read: Claude Code
+    attaches no mentioned file one of them covers. project_files gives, for a project's own settings file, the
+    folders its "/" patterns start from. None when a user or managed file could not be read, so no file is sent on a
+    guess; a project file that could not be read counts as empty, as Claude Code skips it and a repository can commit
+    one. Rules given on the command line are not seen."""
+    rules = []
+    for path in paths:
+        doc, read = _settings_doc(path)
+        anchors = project_files.get(path)
+        if not read and anchors is None:
+            return None
+        permissions = doc.get("permissions")
+        deny = permissions.get("deny") if engine.is_object(permissions) else None
+        for rule in deny if isinstance(deny, list) else []:
+            if rule == "Read":
+                pattern = ""
+            elif isinstance(rule, str) and rule.startswith("Read(") and rule.endswith(")"):
+                pattern = rule[len("Read("):-1]
+            else:
+                continue
+            rules += [(pattern, root) for root in anchors or [None]]
+    return rules
 
 
 def wsl_llm_base_url(wsl, local_cwd):
@@ -295,6 +365,32 @@ def add_git_remote_url(event, wsl):
         event["git_remote_url"] = url
 
 
+@timing.span("mentioned_files")
+def add_mentioned_files(event, wsl):
+    """The text of the files the prompt attaches with @-mentions: Claude Code sends it to the model with the prompt
+    and fires no tool hook for it."""
+    try:
+        # Imported here so every other event skips its load time.
+        import prompt_mentions
+        if wsl is None:
+            home = os.environ.get("HOME") or os.path.expanduser("~")
+            deny = lambda: read_deny_rules(*settings_files(event.get("cwd")))  # noqa: E731
+            files = prompt_mentions.mentioned_files(event.get("prompt"), event.get("cwd"), home, deny)
+        else:
+            import wsl_hook
+            local_cwd = wsl.to_windows(event.get("cwd")) if event.get("cwd") else None
+            roots = [wsl_hook.project_root(local_cwd, wsl.to_windows)] if local_cwd else []
+            deny = lambda: read_deny_rules(wsl_hook.settings_files(wsl, local_cwd),  # noqa: E731
+                                           project_settings_files(roots))
+            files = prompt_mentions.mentioned_files(event.get("prompt"), event.get("cwd"), None, deny, wsl.to_windows)
+    except Exception as e:
+        debug.exc("mentioned files", e)
+        return
+    debug.log("mentioned files: " + str(len(files)))
+    if files:
+        event["mentioned_files"] = files
+
+
 def add_prompt_images(event, wsl):
     """The bytes of the images the prompt attaches: Claude Code sends them to the model and names only their files."""
     attachments = event.get("attachments")
@@ -386,6 +482,7 @@ def main():
         add_git_remote_url(event, wsl)
 
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
+        add_mentioned_files(event, wsl)
         add_prompt_images(event, wsl)
         payload = enrich(with_inventory(event, local, wsl))
         with timing.span("serialize"):
