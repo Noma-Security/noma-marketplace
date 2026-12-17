@@ -15,9 +15,9 @@ import urllib.parse
 
 from . import debug, http_senders, installed_config, timing
 
-TIMEOUT_SECONDS = 10
-MAX_ATTEMPTS = 2
-# Both attempts share one budget so they fit the 25s hook timeout the manifests set.
+TIMEOUT_SECONDS = 25
+MAX_ATTEMPTS = 1
+# The attempts share one budget so it fits the hook timeout the manifests set (30s or more).
 BUDGET_SECONDS = MAX_ATTEMPTS * TIMEOUT_SECONDS
 MIN_ATTEMPT_SECONDS = 1
 DEFAULT_API_URL = "https://api.noma.security"
@@ -72,10 +72,9 @@ def post(payload_str, api_key, api_url, hooks_path, scheme="Bearer", on_response
     on_response set, the parsed JSON object is handed to it instead of printed,
     for agents whose hook protocol is not the backend's response verbatim.
 
-    Two attempts, the second on any failure, through the same client. When the
+    MAX_ATTEMPTS attempts, each after the first on any failure, through the same client. When the
     native client never got the request off the machine, urllib takes over without
-    using up an attempt, so it gets the two tries it had before the native client
-    existed. Every attempt gets an equal share of what is left of the shared budget
+    using up an attempt, so it gets every attempt itself. Every attempt gets an equal share of what is left of the shared budget
     (BUDGET_SECONDS, or less via budget_seconds for a caller that already spent part of
     its hook timeout) for the attempts left, and is skipped below MIN_ATTEMPT_SECONDS. With
     NOMA_DRYRUN set, print the payload instead of sending it (no network). Always returns 0: a failed send is

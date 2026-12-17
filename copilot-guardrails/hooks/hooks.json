@@ -6,7 +6,7 @@
         "type": "command",
         "bash": "sh \"${PLUGIN_ROOT}/scripts/common/run_hook.sh\" copilot_hook.py userPromptSubmitted || true",
         "powershell": "& \"${PLUGIN_ROOT}\\scripts\\common\\run_hook.cmd\" copilot_hook.py userPromptSubmitted; exit 0",
-        "timeoutSec": 25
+        "timeoutSec": 30
       }
     ],
     "preToolUse": [
@@ -14,7 +14,7 @@
         "type": "command",
         "bash": "sh \"${PLUGIN_ROOT}/scripts/common/run_hook.sh\" copilot_hook.py preToolUse || true",
         "powershell": "& \"${PLUGIN_ROOT}\\scripts\\common\\run_hook.cmd\" copilot_hook.py preToolUse; exit 0",
-        "timeoutSec": 25
+        "timeoutSec": 30
       }
     ],
     "postToolUse": [
@@ -22,7 +22,7 @@
         "type": "command",
         "bash": "sh \"${PLUGIN_ROOT}/scripts/common/run_hook.sh\" copilot_hook.py postToolUse || true",
         "powershell": "& \"${PLUGIN_ROOT}\\scripts\\common\\run_hook.cmd\" copilot_hook.py postToolUse; exit 0",
-        "timeoutSec": 25
+        "timeoutSec": 30
       }
     ],
     "agentStop": [
@@ -30,7 +30,7 @@
         "type": "command",
         "bash": "sh \"${PLUGIN_ROOT}/scripts/common/run_hook.sh\" copilot_hook.py agentStop || true",
         "powershell": "& \"${PLUGIN_ROOT}\\scripts\\common\\run_hook.cmd\" copilot_hook.py agentStop; exit 0",
-        "timeoutSec": 25
+        "timeoutSec": 30
       }
     ]
   }

@@ -4,49 +4,49 @@
     "preToolUse": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "beforeShellExecution": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "beforeMCPExecution": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "beforeReadFile": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "beforeSubmitPrompt": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "postToolUse": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "afterFileEdit": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ],
     "afterAgentResponse": [
       {
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
-        "timeout": 30
+        "timeout": 35
       }
     ]
   }

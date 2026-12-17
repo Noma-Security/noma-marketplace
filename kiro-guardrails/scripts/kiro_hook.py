@@ -38,7 +38,7 @@ timing.start(STARTED)
 
 
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.3.18"
+HOOK_VERSION = "1.3.20"
 timing.mark("hook_version", HOOK_VERSION)
 # Kiro has one route: it takes the ingestion key (bare), or the per-endpoint JWT or MDM broker key (Bearer).
 HOOKS_PATH = "/kiro/v1/hooks"
@@ -62,8 +62,8 @@ DEFAULT_BLOCK_REASON = "Blocked by Noma policy."
 DEFAULT_ASK_REASON = "Noma policy requires confirmation."
 
 WHOAMI_TIMEOUT_SECONDS = 3
-# Kiro kills a hook at the 25 s timeout hooks.json sets; the rest covers interpreter startup and the verdict.
-HOOK_BUDGET_SECONDS = 22
+# Kiro kills a hook at the 30 s timeout hooks.json sets; the rest covers interpreter startup and the verdict.
+HOOK_BUDGET_SECONDS = 27
 # One deadline for the whole identity chain; the POST gets what is left of HOOK_BUDGET_SECONDS.
 IDENTITY_BUDGET_SECONDS = 5
 MIN_LOOKUP_SECONDS = 0.5

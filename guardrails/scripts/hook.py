@@ -40,14 +40,14 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.19"
+HOOK_VERSION = "2.10.21"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
 DEBUG_LOG_FILENAME = "claude-code-guardrails-debug.log"
 MAX_INSTRUCTIONS_BYTES = 256 * 1024
-# Claude Code kills a hook at the 25 s timeout hooks.json sets; the rest covers uv startup and exit.
-HOOK_BUDGET_SECONDS = 22
+# Claude Code kills a hook at the 30 s timeout hooks.json sets; the rest covers uv startup and exit.
+HOOK_BUDGET_SECONDS = 27
 SKILL_TOOL_NAME = "Skill"
 # The Skill call waits on hashing, which stops here and keeps only the folders it finished.
 SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
@@ -295,6 +295,23 @@ def add_git_remote_url(event, wsl):
         event["git_remote_url"] = url
 
 
+def add_prompt_images(event, wsl):
+    """The bytes of the images the prompt attaches: Claude Code sends them to the model and names only their files."""
+    attachments = event.get("attachments")
+    if not isinstance(attachments, list) or not attachments:
+        return 0
+    try:
+        with timing.span("prompt_images"):
+            # Imported here so every other event skips its load time.
+            from common import prompt_images
+            count = prompt_images.add_image_data(attachments, wsl.to_windows if wsl is not None else None)
+    except Exception as e:
+        debug.exc("prompt images", e)
+        return 0
+    debug.log("prompt images: " + str(count))
+    return count
+
+
 def with_inventory(event, local, wsl):
     """The event plus the per-scope MCP inventory; the engine degrades to the event alone if discovery turns up
     nothing. A WSL event is discovered from the distro's files and reports their Linux paths. With the distro
@@ -369,6 +386,7 @@ def main():
         add_git_remote_url(event, wsl)
 
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
+        add_prompt_images(event, wsl)
         payload = enrich(with_inventory(event, local, wsl))
         with timing.span("serialize"):
             payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
