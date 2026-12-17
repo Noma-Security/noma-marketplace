@@ -45,7 +45,7 @@ Supported surfaces: the GitHub Copilot CLI, and Copilot chat in VS Code 1.134 or
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/copilot-guardrails-debug.log` |
 | `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 
-The reported `username` is the global `git config user.email` when set (Copilot exposes no account email), else the logged-in GitHub login from Copilot's `config.json`, else the OS username.
+On `userPromptSubmitted` the reported `username` is the global `git config user.email` when set (Copilot exposes no account email), else the logged-in GitHub login from Copilot's `config.json`, else the OS username. Every other event reports the OS username, so it starts no `git` process, and Noma attributes it to the username of its session's last prompt.
 
 ### Operating system credential store
 

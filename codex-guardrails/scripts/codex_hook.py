@@ -38,7 +38,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.15"
+HOOK_VERSION = "2.8.16"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
@@ -297,12 +297,15 @@ def _event_cwd(event):
 
 @timing.span("identity")
 def enrich(event):
-    """username is the ChatGPT account email when logged in, else the global git
-    user.email, else the OS username."""
-    username = engine.resolve_username((("account", account_email),
-                                        ("git", credentials.git_email),
-                                        ("os", credentials.current_user)))
-    return engine.enrich_identity(event, username)
+    """On UserPromptSubmit, username is the ChatGPT account email when logged in,
+    else the global git user.email, else the OS username. Every other event
+    carries the OS username, which reads no file and starts no process: Noma
+    attributes it to the username of its session's prompt."""
+    if event.get("hook_event_name") == "UserPromptSubmit":
+        sources = (("account", account_email), ("git", credentials.git_email), ("os", credentials.current_user))
+    else:
+        sources = (("os", credentials.current_user),)
+    return engine.enrich_identity(event, engine.resolve_username(sources))
 
 
 @timing.span("inventory")

@@ -28,7 +28,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.6.18"
+HOOK_VERSION = "1.6.19"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/github-copilot/v1/hooks"
 HOOKS_PATH_V2 = "/github-copilot/v2/hooks"
@@ -165,12 +165,15 @@ def normalize(event, argv_event):
 
 @timing.span("identity")
 def enrich(event):
-    """username is the global git user.email when set (Copilot never exposes an
-    account email), else the logged-in GitHub login, else the OS user."""
-    username = engine.resolve_username((("git", credentials.git_email),
-                                        ("github", account_login),
-                                        ("os", credentials.current_user)))
-    return engine.enrich_identity(event, username)
+    """On userPromptSubmitted, username is the global git user.email when set
+    (Copilot never exposes an account email), else the logged-in GitHub login,
+    else the OS user. Every other event carries the OS user, which starts no
+    process: Noma attributes it to the username of its session's prompt."""
+    if event.get("hookEventName") == "userPromptSubmitted":
+        sources = (("git", credentials.git_email), ("github", account_login), ("os", credentials.current_user))
+    else:
+        sources = (("os", credentials.current_user),)
+    return engine.enrich_identity(event, engine.resolve_username(sources))
 
 
 def main():
