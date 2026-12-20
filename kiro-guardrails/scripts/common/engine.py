@@ -10,6 +10,7 @@ import codecs
 import enum
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -76,6 +77,9 @@ def file_exists(path):
 
 
 _DRIVE_REMOTE = 4
+_DEVICE_PATH_PREFIXES = ("\\\\?\\", "\\\\.\\", "\\??\\")
+# The device paths of a local volume, lowercased, after the prefix: a volume GUID or a disk volume.
+_LOCAL_VOLUME = re.compile(r"(volume\{[0-9a-f-]+\}|globalroot\\device\\harddiskvolume[0-9]+)(\\|$)")
 
 
 def _drive_type(root):
@@ -89,9 +93,15 @@ def is_network_path(path):
     if not isinstance(path, str):
         return False
     text = path.replace("/", "\\")
-    if text.startswith("\\\\?\\"):
+    if text.startswith(_DEVICE_PATH_PREFIXES):
         text = text[4:]
-        if text[:4].upper() == "UNC\\":
+        # Windows resolves ".." in a device path, so "HarddiskVolume3\\..\\Mup\\host" or "C:\\..\\UNC\\host" is a share.
+        if any(segment and not segment.strip(". ") for segment in text.split("\\")):
+            return True
+        if _LOCAL_VOLUME.match(text.lower()):
+            return False
+        # Any other device path but a drive letter can name a share: UNC\host, GLOBALROOT\Device\Mup\host.
+        if text[1:2] != ":":
             return True
     elif text.startswith("\\\\"):
         return True

@@ -16,33 +16,20 @@ Stdlib only, no f-strings/annotations - runs on any python3.
 
 import itertools
 import os
-import re
-import stat
 import sys
 import time
 
 try:
-    from common import engine
+    from common import engine, skill_fingerprint, skill_folders
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine
-
-import skill_fingerprint
+    from common import engine, skill_fingerprint, skill_folders
 
 SKILL_TOOL_NAME = "Skill"
 # Claude Code stacks up to six skills typed at the start of an interactive prompt ("/a /b args"); -p loads the first.
 MAX_TYPED_SKILLS = 6
 # Share of the time left that listing a stacked prompt's roots keeps when it pauses to hash the later skills' folders.
 LATER_SKILLS_HASH_SHARE = 0.25
-LISTING_PAUSED = object()
-SKILL_FILE_NAME = "SKILL.md"
-FRONTMATTER_MAX_BYTES = 16 * 1024
-NAME_KEYS = ("name", '"name"', "'name'")
-# In a plain scalar a comment starts at a "#" after whitespace, so "C#-helper" keeps its "#".
-INLINE_COMMENT = re.compile(r"\s#")
-# A ">" folded or "|" literal block scalar header, with optional chomping and indentation indicators.
-BLOCK_SCALAR_HEADER = re.compile(r"^[>|][-+]?[1-9]?[-+]?$")
-NULL_SCALARS = frozenset(("~", "null", "Null", "NULL"))
 # Module-level so tests can repoint it.
 MANAGED_SKILLS_DIR = os.path.join(
     "C:\\Program Files\\ClaudeCode" if skill_fingerprint.IS_WINDOWS
@@ -151,7 +138,7 @@ def _fingerprints_by_name(candidates, names, deadline):
     deferred = []
     try:
         for candidate in candidates:
-            if candidate is LISTING_PAUSED:
+            if candidate is skill_folders.LISTING_PAUSED:
                 deferred = _hash_later_names(found, deferred, names, deadline)
             elif names[0] in candidate[3]:
                 _hash_candidate(found, candidate, deadline)
@@ -200,23 +187,16 @@ def _project_root(event):
     return engine.git_repository_root(cwd) or cwd
 
 
-def _home_owner_uid(home):
-    try:
-        return os.stat(home).st_uid
-    except (OSError, ValueError):
-        return None
-
-
 def _bare_skill_dirs(home, project_root, wanted, deadline, pause=None):
     if not wanted:
         return
     roots = (
         (MANAGED_SKILLS_DIR, False, None),
-        (os.path.join(home, ".claude", "skills"), not skill_fingerprint.IS_WINDOWS, _home_owner_uid(home)),
+        (os.path.join(home, ".claude", "skills"), not skill_fingerprint.IS_WINDOWS, skill_folders.home_owner_uid(home)),
         (os.path.join(project_root, ".claude", "skills"), False, None),
     )
     for skills_root, follow_file_symlinks, owner_uid in roots:
-        for candidate in _matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, deadline, pause):
+        for candidate in skill_folders.matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, deadline, pause):
             yield candidate
 
 
@@ -254,7 +234,7 @@ def _plugin_skill_dirs(home, project_root, wanted_by_plugin, wanted_in_every_plu
             if resolved in seen or not resolved.startswith(plugins_root.rstrip(os.sep) + os.sep):
                 continue
             seen.add(resolved)
-            for candidate in _matching_skill_dirs(os.path.join(install_path, "skills"), wanted, False, None, deadline,
+            for candidate in skill_folders.matching_skill_dirs(os.path.join(install_path, "skills"), wanted, False, None, deadline,
                                                   pause):
                 yield candidate
 
@@ -277,153 +257,3 @@ def _active_install_path(install, project_root):
             return None
     install_path = install.get("installPath")
     return install_path if isinstance(install_path, str) and install_path else None
-
-
-def _matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, deadline, pause=None):
-    """(folder, follow, owner, names) for each direct child skill folder whose folder or frontmatter name is a key of
-    wanted, as discovery would capture it; names joins the wanted lists of the keys it matched.
-
-    Yields LISTING_PAUSED in between when pause() is true. Raises DeadlineExceeded once time.monotonic() passes
-    deadline (None: no limit)."""
-    skill_fingerprint.check_deadline(deadline)
-    if pause is not None and pause():
-        yield LISTING_PAUSED
-    if not os.path.isdir(skills_root):
-        return
-    try:
-        children = sorted(os.listdir(skills_root))
-        if follow_file_symlinks and owner_uid is None:
-            owner_uid = os.lstat(skills_root).st_uid
-    except (OSError, ValueError):
-        return
-    if owner_uid is None or (not skill_fingerprint.IS_WINDOWS and owner_uid == 0):
-        follow_file_symlinks = False
-    for child in children:
-        skill_fingerprint.check_deadline(deadline)
-        if pause is not None and pause():
-            yield LISTING_PAUSED
-        skill_dir = os.path.join(skills_root, child)
-        if skill_fingerprint.is_link_or_junction(skill_dir) and not (
-                follow_file_symlinks and skill_fingerprint.is_safe_symlinked(skill_dir, owner_uid, stat.S_ISDIR)):
-            continue
-        if not os.path.isdir(skill_dir):
-            continue
-        skill_md = os.path.join(skill_dir, SKILL_FILE_NAME)
-        if os.path.islink(skill_md):
-            if not (follow_file_symlinks and skill_fingerprint.is_safe_symlinked(skill_md, owner_uid)):
-                continue
-        elif not os.path.isfile(skill_md):
-            continue
-        keys = [child.lower()] if child.lower() in wanted else []
-        if len(keys) < len(wanted):
-            frontmatter_name = _frontmatter_name(skill_md)
-            if frontmatter_name in wanted and frontmatter_name not in keys:
-                keys.append(frontmatter_name)
-        if keys:
-            yield skill_dir, follow_file_symlinks, owner_uid, [name for key in keys for name in wanted[key]]
-
-
-def _frontmatter_name(skill_md):
-    """The SKILL.md frontmatter's top-level name, lowercased, or None.
-
-    The value is read as YAML reads it, like the skill inventory (insights_digestion/skills/frontmatter.go):
-    quotes, inline comments, block scalars and continuation lines."""
-    text = engine.read_text_file(skill_md, FRONTMATTER_MAX_BYTES)
-    lines = (text or "").lstrip("\ufeff").splitlines()
-    if not lines or lines[0].strip() != "---":
-        return None
-    for index in range(1, len(lines)):
-        line = lines[index]
-        if line.strip() == "---":
-            return None
-        key, separator, value = line.partition(":")
-        if separator and key.rstrip() in NAME_KEYS:
-            value = _yaml_scalar(value.strip(), _indented_lines(lines[index + 1:])).strip()
-            return value.lower() or None
-    return None
-
-
-def _indented_lines(lines):
-    """The lines that still belong to a top-level key's value: blank or indented, up to the closing fence."""
-    taken = []
-    for line in lines:
-        if line.strip() == "---" or (line.strip() and not line[0].isspace()):
-            break
-        taken.append(line)
-    return taken
-
-
-def _yaml_scalar(first, following):
-    """A top-level scalar's text, from the rest of its key line and the indented lines after it."""
-    first_text, commented = _strip_comment(first)
-    if BLOCK_SCALAR_HEADER.match(first_text):
-        return _block_scalar(first_text[0], [line.strip() for line in following])
-    if first_text[:1] in ("'", '"'):
-        return _quoted_scalar(first_text)
-    parts = [first_text]
-    for line in following if not commented else ():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("#"):
-            break
-        text, commented = _strip_comment(stripped)
-        parts.append(text)
-        if commented:
-            break
-    value = " ".join(part for part in parts if part)
-    return "" if value in NULL_SCALARS else value
-
-
-def _strip_comment(value):
-    """(value without its inline comment, whether there was one)."""
-    if value.startswith("#"):
-        return "", True
-    if value[:1] in ("'", '"'):
-        return value, False
-    comment = INLINE_COMMENT.search(value)
-    if comment is None:
-        return value, False
-    return value[:comment.start()].strip(), True
-
-
-def _block_scalar(style, lines):
-    """Literal ("|") keeps line breaks; folded (">") joins lines and breaks only at blank lines."""
-    while lines and not lines[-1]:
-        lines = lines[:-1]
-    while lines and not lines[0]:
-        lines = lines[1:]
-    if style == "|":
-        return "\n".join(lines)
-    paragraphs, paragraph = [], []
-    for line in lines:
-        if line:
-            paragraph.append(line)
-        else:
-            paragraphs.append(" ".join(paragraph))
-            paragraph = []
-    return "\n".join(paragraphs + [" ".join(paragraph)])
-
-
-def _quoted_scalar(value):
-    """A quoted scalar's text with its quote escapes resolved; "" when text other than a comment follows it."""
-    quote = value[0]
-    text = []
-    index = 1
-    while index < len(value):
-        char = value[index]
-        following = value[index + 1:index + 2]
-        if quote == '"' and char == "\\" and following in ('"', "\\"):
-            text.append(following)
-            index += 2
-            continue
-        if quote == "'" and char == "'" and following == "'":
-            text.append("'")
-            index += 2
-            continue
-        if char == quote:
-            rest = value[index + 1:].strip()
-            return "".join(text) if not rest or rest.startswith("#") else ""
-        text.append(char)
-        index += 1
-    return value[1:]

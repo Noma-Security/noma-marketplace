@@ -43,7 +43,7 @@ timing.start(STARTED)
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.7.21"
+HOOK_VERSION = "1.7.22"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
@@ -60,6 +60,13 @@ IDE_STATE_KEY = ("src.vs.platform.reactivestorage.browser.reactiveStorageService
 IDE_ADMIN_KEY = "adminSettings.cached"
 # Wall-clock cap on reading those rows: a slow disk must not delay the prompt.
 IDE_LOOKUP_TIMEOUT_SECONDS = 0.5
+# Wall-clock cap on finding and hashing the skill folders of one event; later folders go unsent.
+SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
+SKILL_EVENTS = ("preToolUse", "beforeReadFile", "beforeShellExecution", "beforeMCPExecution", "beforeSubmitPrompt")
+# Noma scans these tools on beforeReadFile and beforeShellExecution, and drops their preToolUse copy.
+TOOLS_WITH_OWN_EVENT = ("Read", "Shell")
+# Noma scans an MCP call on beforeMCPExecution, and drops its "MCP:<tool>" preToolUse copy.
+MCP_TOOL_PREFIX = "MCP:"
 
 
 def ide_state_db(home):
@@ -157,6 +164,38 @@ def enrich(payload):
     return engine.enrich_identity(payload, None)
 
 
+def reports_skills(event):
+    """A tool call Noma scans, or a prompt that can invoke a skill: it types a "/name" or attaches a file."""
+    hook_event_name = event.get("hook_event_name")
+    if hook_event_name == "preToolUse":
+        tool_name = event.get("tool_name")
+        return tool_name not in TOOLS_WITH_OWN_EVENT and not str(tool_name).startswith(MCP_TOOL_PREFIX)
+    if hook_event_name == "beforeSubmitPrompt":
+        prompt = event.get("prompt")
+        return bool(event.get("attachments")) or (isinstance(prompt, str) and "/" in prompt)
+    return hook_event_name in SKILL_EVENTS
+
+
+@timing.span("skill_fingerprints")
+def add_skill_fingerprints(event):
+    """Fingerprints of the skill folders the event's tool call touches or its prompt invokes."""
+    try:
+        # Imported here so every other event skips its load time.
+        import cursor_skills
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
+        if event.get("hook_event_name") == "beforeSubmitPrompt":
+            field, value = "invoked_skills", cursor_skills.prompt_skills(event, home, deadline)
+        else:
+            field, value = "skill_content_fingerprints", cursor_skills.tool_call_fingerprints(event, home, deadline)
+    except Exception as e:
+        debug.exc("skill fingerprints", e)
+        return
+    debug.log("skill fingerprints: " + str(len(value)) + " " + field)
+    if value:
+        event[field] = value
+
+
 def attach_mcp_inventory(event, home):
     """Attach the Cursor MCP inventory to a prompt event's payload.
 
@@ -191,6 +230,9 @@ def main():
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         event = None
+
+    if event is not None and reports_skills(event):
+        add_skill_fingerprints(event)
 
     if event is not None and event.get("hook_event_name") == "beforeSubmitPrompt":
         # Augment the prompt event with the Cursor MCP inventory. The engine

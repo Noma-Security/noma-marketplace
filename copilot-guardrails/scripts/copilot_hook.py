@@ -28,11 +28,12 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.6.21"
+HOOK_VERSION = "1.6.22"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/github-copilot/v1/hooks"
 HOOKS_PATH_V2 = "/github-copilot/v2/hooks"
 DEBUG_LOG_FILENAME = "copilot-guardrails-debug.log"
+SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
 # Branded before the import-time config load so its debug lines land in this hook's log.
 debug.set_log_filename(DEBUG_LOG_FILENAME)
 installed_config.apply_installed_env()
@@ -176,6 +177,23 @@ def enrich(event):
     return engine.enrich_identity(event, engine.resolve_username(sources))
 
 
+@timing.span("skill_fingerprints")
+def add_skill_fingerprints(event):
+    """Fingerprints of the skill folders the tool call invokes or touches."""
+    try:
+        # Imported here so every other event skips its load time.
+        import copilot_skills
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
+        fingerprints = copilot_skills.tool_call_fingerprints(event, home, copilot_home(home), deadline)
+    except Exception as e:
+        debug.exc("skill fingerprints", e)
+        return
+    debug.log("skill fingerprints: " + str(len(fingerprints)))
+    if fingerprints:
+        event["skill_content_fingerprints"] = fingerprints
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -204,6 +222,8 @@ def main():
         debug.log("event " + str(event.get("hookEventName")) + "; no inventory")
         if event.get("hookEventName") == "agentStop":
             event = add_last_assistant_message(event)
+        elif event.get("hookEventName") == "preToolUse":
+            add_skill_fingerprints(event)
         payload = enrich(event)
 
     payload["hookVersion"] = HOOK_VERSION
