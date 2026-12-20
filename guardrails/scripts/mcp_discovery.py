@@ -9,13 +9,15 @@ Stdlib only, no f-strings/annotations — runs on any python3.
 """
 
 import os
+import re
 import sys
+from urllib.parse import urlsplit, urlunsplit
 
 try:
-    from common import engine, debug, mcp_utils, timing
+    from common import engine, debug, mcp_utils, redaction, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import engine, debug, mcp_utils, timing
+    from common import engine, debug, mcp_utils, redaction, timing
 
 
 # Path module for comparisons only (filesystem access stays on os.path).
@@ -44,6 +46,20 @@ MANAGED_SETTINGS_PATHS = [
 # Claude Code holds both a plugin's plugin.json and a marketplace's
 # marketplace.json under a .claude-plugin subdirectory.
 _CLAUDE_PLUGIN_DIR = ".claude-plugin"
+
+
+# The Claude desktop app (macOS) keeps each Code-tab session's state, including the
+# claude.ai connectors it attached, under this directory; the CLI it spawns names the file
+# through these environment variables. Other OSes' layouts are unverified, so only macOS reads it.
+_DESKTOP_SESSIONS_DIR = os.path.join("Library", "Application Support", "Claude", "claude-code-sessions")
+_DESKTOP_ENTRYPOINT = "claude-desktop"
+_DESKTOP_SESSION_MAX_BYTES = 16 * 1024 * 1024
+# One path segment: the ids name a file under the sessions dir and must not escape it.
+_SESSION_PATH_PART_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+# Longer urls are skipped, not masked: secret masking is superlinear on long strings.
+_CONNECTOR_URL_MAX = 2048
+# The name after a path segment's leading "@"; it stops at the next delimiter, so scans stay linear.
+_SEGMENT_NAME_RE = re.compile(r"[^/?#:@]*")
 
 
 # --- discovery helpers -------------------------------------------------------
@@ -233,6 +249,109 @@ def _inside(path, parent):
     return path == parent or path.startswith(parent.rstrip(_PATH_CMP.sep) + _PATH_CMP.sep)
 
 
+def _desktop_session_path(home, environ):
+    """The desktop app's state file for this session, or None outside a desktop Code-tab session."""
+    if sys.platform != "darwin" or environ.get("CLAUDE_CODE_ENTRYPOINT") != _DESKTOP_ENTRYPOINT:
+        return None
+    parts = [environ.get(name) or "" for name in
+             ("CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID", "CLAUDE_CODE_HOST_SESSION_ID")]
+    if not all(_SESSION_PATH_PART_RE.match(part) for part in parts):
+        debug.log("discovery: desktop session ids missing or malformed; no connectors")
+        return None
+    return os.path.join(home, _DESKTOP_SESSIONS_DIR, parts[0], parts[1], parts[2] + ".json")
+
+
+def _plausible_host(host):
+    return "." in host or ":" in host or host.lower() == "localhost"
+
+
+def _may_hold_cut_userinfo(after_authority, parts):
+    """True when credentials cut short by a "/", "?" or "#" may sit in the kept url.
+
+    Past the authority, an "@" is kept only to open a path segment that names no host
+    ("/@owner/..."); any other "@" drops the url, which then falls back to the connector's name.
+    """
+    if "@" not in after_authority:
+        return False
+    try:
+        parts.port
+    except ValueError:
+        return True
+    # Parsed userinfo already ends at its "@"; without one, a bare name may be a cut username.
+    if "@" not in parts.netloc and not _plausible_host(parts.hostname or ""):
+        return True
+    at = after_authority.find("@")
+    while at != -1:
+        if after_authority[at - 1:at] != "/":
+            return True
+        name = _SEGMENT_NAME_RE.match(after_authority, at + 1).group()
+        if _plausible_host(name) or after_authority[at + 1:at + 2] == "[":
+            return True
+        at = after_authority.find("@", at + 1)
+    return False
+
+
+def _connector_url(url):
+    """The url without query, fragment or credentials (they can carry secrets and are not part of its identity), or None."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    # Only "http(s)://<authority>" exactly as written: a missing "//" or a tab or newline that
+    # urlsplit drops would shift where the authority ends.
+    prefix = parts.scheme + "://" + parts.netloc
+    if parts.scheme not in ("http", "https") or not parts.hostname or url[:len(prefix)].lower() != prefix.lower():
+        return None
+    if _may_hold_cut_userinfo(url[len(prefix):], parts):
+        return None
+    stripped = urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+    return redaction.sanitize_str(stripped) if len(stripped) <= _CONNECTOR_URL_MAX else None
+
+
+def _desktop_connectors(doc):
+    """{uuid: {name, url}} from a desktop session doc's remoteMcpServersConfig.
+
+    The doc also holds titles, summaries and prompt snapshots, so only these three fields
+    are read; a connector's tool list is never sent.
+    """
+    servers = doc.get("remoteMcpServersConfig") if engine.is_object(doc) else None
+    if not isinstance(servers, list):
+        return {}
+    out = {}
+    for server in servers:
+        if not engine.is_object(server):
+            continue
+        connector_id, name, url = server.get("uuid"), server.get("name"), server.get("url")
+        # The id's format is the broker's to validate; it can change without a plugin release.
+        if not (isinstance(connector_id, str) and connector_id):
+            continue
+        entry = {}
+        if isinstance(name, str) and name:
+            entry["name"] = name
+        url = _connector_url(url) if isinstance(url, str) and url else None
+        if url:
+            entry["url"] = url
+        if entry:
+            out[connector_id] = entry
+    return out
+
+
+def desktop_connector_candidates(home, environ=None):
+    """The claude.ai connectors the desktop app attached to this session, as one candidate.
+
+    They ride under "connectors", never "mcpServers": a broker that predates this artifact
+    merges every mcpServers entry by name and would treat a connector as a configured server.
+    """
+    path = _desktop_session_path(home, os.environ if environ is None else environ)
+    if path is None:
+        return []
+    # A FIFO or device at the path would block the read; only a regular file is read.
+    doc = engine.read_json(path, _DESKTOP_SESSION_MAX_BYTES) if os.path.isfile(path) else None
+    connectors = _desktop_connectors(doc)
+    content = {"connectors": connectors} if connectors else {}
+    return [("connector", "claude_desktop_session_json", path, content)]
+
+
 def project_root(cwd, to_local=_unmapped):
     """The project root for cwd: the git root (the main checkout's for a linked worktree), else cwd itself."""
     root = engine.git_repository_root(cwd) or cwd
@@ -255,6 +374,7 @@ def discover_claude_code(home, cwd, to_local=_unmapped):
       plugin       : each installed plugin's manifest + .mcp.json
       managed      : enterprise managed-mcp.json / managed-settings.json
       remote       : server-pushed ~/.claude/remote-settings.json
+      connector    : the desktop app's session file (claude.ai connectors, macOS only)
     """
     with timing.span("inventory.project"):
         root = project_root(cwd, to_local)
@@ -266,6 +386,7 @@ def discover_claude_code(home, cwd, to_local=_unmapped):
     with timing.span("inventory.user"):
         candidates.extend(_claude_json_candidates(home, root, to_local))
         candidates.extend(mcp_utils.mcp_file_candidates("user", "claude_mcp_json", os.path.join(home, ".claude")))
+        candidates.extend(desktop_connector_candidates(home))
     with timing.span("inventory.project"):
         candidates.extend(mcp_utils.mcp_file_candidates("project", "claude_mcp_json", root))
     with timing.span("inventory.plugins"):
