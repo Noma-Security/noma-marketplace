@@ -7,7 +7,7 @@
     {
       "name": "guardrails",
       "source": "./guardrails",
-      "version": "2.10.24"
+      "version": "2.10.25"
     }
   ]
 }
