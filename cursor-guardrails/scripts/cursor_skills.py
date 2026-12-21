@@ -32,7 +32,6 @@ AGENT_DIRS = (".cursor", ".agents", ".claude", ".codex", ".grok")
 MANAGED_SKILLS_ROOT_NAME = "skills-cursor"
 # A path names a skill only under a folder with one of these names, so any other path costs no disk read.
 SKILLS_ROOT_NAMES = ("skills", MANAGED_SKILLS_ROOT_NAME)
-MAX_TYPED_SKILLS = 16
 MAX_WORKSPACE_ROOTS = 8
 TRANSCRIPT_MAX_BYTES = 64 * 1024 * 1024
 # Cursor creates the transcript a few tens of ms after a session's first tool call starts its hook.
@@ -69,54 +68,16 @@ def prompt_skills(event, home, deadline=None):
     """{"name", "skill_content_fingerprints"} for each skill the prompt types as "/name", in typed order, then an
     unnamed entry for each skill folder its attached files sit in, MAX_TYPED_SKILLS entries at most; [] when none.
 
-    A name no folder matches is left out. Each skills root is listed once for all the names. Once time.monotonic()
-    passes deadline, each name keeps the folders hashed so far."""
-    names = typed_skill_names(event.get("prompt"))
-    found = {}
-    try:
-        for candidate in _named_skill_dirs(event, home, names, deadline):
-            skill_dir, follow_file_symlinks, owner_uid, matched = candidate
-            fingerprint = skill_fingerprint.folder_fingerprint(skill_dir, follow_file_symlinks, owner_uid, deadline)
-            for name in matched if fingerprint else ():
-                if fingerprint not in found.setdefault(name, []):
-                    found[name].append(fingerprint)
-    except skill_fingerprint.DeadlineExceeded:
-        pass
-    # Only matched names count toward the limit, so words such as "/tmp" never push a skill out.
-    skills = [{"name": name, "skill_content_fingerprints": found[name]}
-              for name in names if found.get(name)][:MAX_TYPED_SKILLS]
+    A name no folder matches is left out. The roots are walked for all the names at once. Once
+    time.monotonic() passes deadline, each name keeps the folders hashed so far."""
+    names = skill_folders.slash_skill_names(event.get("prompt"))
+    found = skill_folders.named_fingerprints(names, _skills_roots(event, home), deadline)
+    skills = skill_folders.typed_skills(names, found)
     attached = skill_folders.unique(_path_skill_dirs(_attachment_paths(event), None, home))
     # The broker keeps MAX_TYPED_SKILLS entries of a prompt, so the attached skills take the room the typed ones left.
-    for fingerprint in _fingerprints(attached[:MAX_TYPED_SKILLS - len(skills)], home, deadline):
+    for fingerprint in _fingerprints(attached[:skill_folders.MAX_TYPED_SKILLS - len(skills)], home, deadline):
         skills.append({"skill_content_fingerprints": [fingerprint]})
     return skills
-
-
-def typed_skill_names(prompt):
-    """Each "/name" word of the prompt, in order, without repeats: Cursor attaches a skill typed or picked anywhere in
-    the prompt. A word with a second separator is a path, not a skill."""
-    if not isinstance(prompt, str):
-        return []
-    names = []
-    seen = set()
-    for word in prompt.split():
-        name = word[1:] if word.startswith("/") else ""
-        if name and "/" not in name and "\\" not in name and name not in seen:
-            seen.add(name)
-            names.append(name)
-    return names
-
-
-def _named_skill_dirs(event, home, names, deadline):
-    wanted = {}
-    for name in names:
-        wanted.setdefault(name.lower(), []).append(name)
-    if not wanted:
-        return
-    for skills_root, follow_file_symlinks, owner_uid in _skills_roots(event, home):
-        for candidate in skill_folders.matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid,
-                                                           deadline, max_depth=skill_fingerprint.WALK_MAX_DEPTH):
-            yield candidate
 
 
 def _skills_roots(event, home):

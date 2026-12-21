@@ -38,7 +38,7 @@ timing.start(STARTED)
 
 
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.3.22"
+HOOK_VERSION = "1.3.23"
 timing.mark("hook_version", HOOK_VERSION)
 # Kiro has one route: it takes the ingestion key (bare), or the per-endpoint JWT or MDM broker key (Bearer).
 HOOKS_PATH = "/kiro/v1/hooks"
@@ -67,6 +67,11 @@ HOOK_BUDGET_SECONDS = 27
 # One deadline for the whole identity chain; the POST gets what is left of HOOK_BUDGET_SECONDS.
 IDENTITY_BUDGET_SECONDS = 5
 MIN_LOOKUP_SECONDS = 0.5
+# Wall-clock cap on finding and hashing the skill folders of one event; later folders go unsent.
+SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
+# An MCP call's arguments are not read for skill paths ("mcp_<server>_<tool>", or "tool_load", which loads MCP tools).
+MCP_TOOL_PREFIX = "mcp_"
+MCP_LOADER_TOOL_NAME = "tool_load"
 KIRO_CLI_NAMES = ("kiro-cli", "kiro-cli.exe")
 KIRO_CLI_PATHS = ("/Applications/Kiro CLI.app/Contents/MacOS/kiro-cli",)
 KIRO_TOKEN_PATH = (".aws", "sso", "cache", "kiro-auth-token.json")
@@ -373,6 +378,39 @@ def enrich(event):
     return engine.enrich_identity(event, credentials.current_user())
 
 
+# --- skills: the folders a tool call touches or a prompt types ---------------------
+
+
+def reports_skills(event):
+    """A tool call that can load a skill or touch its files, or a prompt that can type a skill as "/name"."""
+    event_name = event.get("hook_event_name")
+    if event_name == EVENT_PRE_TOOL:
+        tool_name = str(event.get("tool_name"))
+        return tool_name != MCP_LOADER_TOOL_NAME and not tool_name.startswith(MCP_TOOL_PREFIX)
+    prompt = event.get("prompt")
+    return event_name == EVENT_PROMPT and isinstance(prompt, str) and "/" in prompt
+
+
+@timing.span("skill_fingerprints")
+def add_skill_fingerprints(event, home):
+    """Fingerprints of the skill folders the event's tool call touches or its prompt types."""
+    try:
+        # Imported here so every other event skips its load time.
+        import kiro_skills
+        deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
+        if event.get("hook_event_name") == EVENT_PROMPT:
+            field, value = "invoked_skills", kiro_skills.prompt_skills(event, home, kiro_home(home), deadline)
+        else:
+            field = "skill_content_fingerprints"
+            value = kiro_skills.tool_call_fingerprints(event, home, kiro_home(home), deadline)
+    except Exception as e:
+        debug.exc("skill fingerprints", e)
+        return
+    debug.log("skill fingerprints: " + str(len(value)) + " " + field)
+    if value:
+        event[field] = value
+
+
 # --- the backend verdict, mapped onto Kiro's protocol ----------------------------
 
 
@@ -438,6 +476,9 @@ def main():
     event = normalize(event, sys.argv[1] if len(sys.argv) > 1 else None)
     event_name = event.get("hook_event_name")
     home = os.environ.get("HOME") or os.path.expanduser("~")
+
+    if reports_skills(event):
+        add_skill_fingerprints(event, home)
 
     if event_name == EVENT_PROMPT:
         debug.log("event UserPromptSubmit; building MCP inventory")

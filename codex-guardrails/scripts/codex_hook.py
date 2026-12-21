@@ -38,11 +38,15 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.20"
+HOOK_VERSION = "2.8.21"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
 DEBUG_LOG_FILENAME = "codex-guardrails-debug.log"
+# Wall-clock cap on finding and hashing the skill folders of one event; later folders go unsent.
+SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
+# An MCP call's arguments are not read for skill paths, so the hook skips the work.
+MCP_TOOL_PREFIX = "mcp__"
 # Branded before the import-time config load so its debug lines land in this hook's log.
 debug.set_log_filename(DEBUG_LOG_FILENAME)
 installed_config.apply_installed_env()
@@ -322,6 +326,36 @@ def add_mcp_artifacts(event):
     return event
 
 
+def reports_skills(event):
+    """A tool call that can touch a skill's files, or a prompt that can mention a skill as "$name"."""
+    hook_event_name = event.get("hook_event_name")
+    if hook_event_name == "PreToolUse":
+        return not str(event.get("tool_name")).startswith(MCP_TOOL_PREFIX)
+    prompt = event.get("prompt")
+    return hook_event_name == "UserPromptSubmit" and isinstance(prompt, str) and "$" in prompt
+
+
+@timing.span("skill_fingerprints")
+def add_skill_fingerprints(event):
+    """Fingerprints of the skill folders the event's tool call touches or its prompt mentions."""
+    try:
+        # Imported here so every other event skips its load time.
+        import codex_skills
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        deadline = time.monotonic() + SKILL_FINGERPRINT_BUDGET_SECONDS
+        if event.get("hook_event_name") == "UserPromptSubmit":
+            field, value = "invoked_skills", codex_skills.prompt_skills(event, home, _codex_home(home), deadline)
+        else:
+            field = "skill_content_fingerprints"
+            value = codex_skills.tool_call_fingerprints(event, home, _codex_home(home), deadline)
+    except Exception as e:
+        debug.exc("skill fingerprints", e)
+        return
+    debug.log("skill fingerprints: " + str(len(value)) + " " + field)
+    if value:
+        event[field] = value
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -340,6 +374,9 @@ def main():
         return 0
 
     event["hook_version"] = HOOK_VERSION
+
+    if reports_skills(event):
+        add_skill_fingerprints(event)
 
     if event.get("hook_event_name") == "UserPromptSubmit":
         # Prompt only: resolving it parses the Codex config, and the backend keeps it for

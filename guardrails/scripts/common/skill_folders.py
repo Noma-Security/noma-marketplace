@@ -30,6 +30,9 @@ MAX_PATH_CHARS = 4096
 HOME_PREFIXES = ("~", "$home", "${home}", "$env:userprofile", "%userprofile%")
 # The number of fingerprints the broker keeps for one call.
 MAX_SKILL_DIRS = 64
+# The broker keeps this many skills of a prompt.
+MAX_TYPED_SKILLS = 16
+GIT_ENTRY_NAME = ".git"
 
 
 def home_owner_uid(home):
@@ -45,9 +48,11 @@ def descends_into(folder):
     return not (name.startswith(".") or name in skill_fingerprint.WALK_SKIP_DIRS or os.path.islink(folder))
 
 
-def matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, deadline, pause=None, max_depth=1):
+def matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, deadline, pause=None, max_depth=1,
+                        by_folder_name=True, by_frontmatter=True):
     """(folder, follow, owner, names) for each skill folder of the root whose folder or frontmatter name is a key of
-    wanted, as discovery would capture it; names joins the wanted lists of the keys it matched.
+    wanted, as discovery would capture it; names joins the wanted lists of the keys it matched. by_folder_name and
+    by_frontmatter pick which of the two names are compared.
 
     max_depth 1 takes the root's direct children. skill_fingerprint.WALK_MAX_DEPTH is for an agent whose roots
     discovery reads recursively: a folder with no SKILL.md is searched too, and a skill folder is never searched for
@@ -68,11 +73,13 @@ def matching_skill_dirs(skills_root, wanted, follow_file_symlinks, owner_uid, de
     if owner_uid is None or (not skill_fingerprint.IS_WINDOWS and owner_uid == 0):
         follow_file_symlinks = False
     for found in _matching_children(skills_root, children, wanted, follow_file_symlinks, owner_uid, deadline, pause,
-                                    max_depth):
+                                    max_depth, (by_folder_name, by_frontmatter)):
         yield found
 
 
-def _matching_children(parent, children, wanted, follow_file_symlinks, owner_uid, deadline, pause, depth_left):
+def _matching_children(parent, children, wanted, follow_file_symlinks, owner_uid, deadline, pause, depth_left,
+                       match_by):
+    by_folder_name, by_frontmatter = match_by
     for child in children:
         skill_fingerprint.check_deadline(deadline)
         if pause is not None and pause():
@@ -95,16 +102,88 @@ def _matching_children(parent, children, wanted, follow_file_symlinks, owner_uid
                 except (OSError, ValueError):
                     continue
                 for found in _matching_children(skill_dir, grandchildren, wanted, follow_file_symlinks, owner_uid,
-                                                deadline, pause, depth_left - 1):
+                                                deadline, pause, depth_left - 1, match_by):
                     yield found
             continue
-        keys = [child.lower()] if child.lower() in wanted else []
-        if len(keys) < len(wanted):
+        keys = [child.lower()] if by_folder_name and child.lower() in wanted else []
+        if by_frontmatter and len(keys) < len(wanted):
             named = frontmatter_name(skill_md)
             if named in wanted and named not in keys:
                 keys.append(named)
         if keys:
             yield skill_dir, follow_file_symlinks, owner_uid, [name for key in keys for name in wanted[key]]
+
+
+def slash_skill_names(prompt):
+    """Each "/name" word of the prompt, in order, without repeats. A word with a second separator is a path, not a
+    skill."""
+    if not isinstance(prompt, str):
+        return []
+    names = []
+    seen = set()
+    for word in prompt.split():
+        name = word[1:] if word.startswith("/") else ""
+        if name and "/" not in name and "\\" not in name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def typed_skills(names, found):
+    """{"name", "skill_content_fingerprints"} for the first MAX_TYPED_SKILLS names found has, in order.
+
+    Only matched names count toward the limit, so words such as "/tmp" never push a skill out."""
+    return [{"name": name, "skill_content_fingerprints": found[name]} for name in names if name in found][
+        :MAX_TYPED_SKILLS]
+
+
+def named_fingerprints(names, skills_roots, deadline, name_keys=None):
+    """{name: fingerprints} of the skill folders under the (root, follow file links, owner) roots whose folder or
+    frontmatter name is one of the name's keys: name_keys(name), else the name lowercased. A name no folder matches has
+    no entry.
+
+    Folder names are compared across all roots before any SKILL.md is read, so a deadline hit while reading the
+    frontmatter of many other folders keeps the folder-name matches. Once time.monotonic() passes deadline, each name
+    keeps the folders hashed so far."""
+    found = {}
+    wanted = {}
+    for name in names:
+        for key in unique(name_keys(name) if name_keys is not None else [name.lower()]):
+            if key:
+                wanted.setdefault(key, []).append(name)
+    if not wanted:
+        return found
+    skills_roots = list(skills_roots)
+    hashed = {}
+    try:
+        for by_folder_name in (True, False):
+            for skills_root, follow_file_symlinks, owner_uid in skills_roots:
+                for skill_dir, follow, owner, matched in matching_skill_dirs(
+                        skills_root, wanted, follow_file_symlinks, owner_uid, deadline,
+                        max_depth=skill_fingerprint.WALK_MAX_DEPTH, by_folder_name=by_folder_name,
+                        by_frontmatter=not by_folder_name):
+                    if skill_dir not in hashed:
+                        hashed[skill_dir] = skill_fingerprint.folder_fingerprint(skill_dir, follow, owner, deadline)
+                    for name in matched if hashed[skill_dir] else ():
+                        if hashed[skill_dir] not in found.setdefault(name, []):
+                            found[name].append(hashed[skill_dir])
+    except skill_fingerprint.DeadlineExceeded:
+        pass
+    return found
+
+
+def argument_paths(arguments):
+    """Every top-level argument of a tool call as a path candidate; a command, or each item of one sent as a list,
+    gives its words."""
+    paths = []
+    for key, value in arguments.items():
+        values = value if isinstance(value, list) else [value]
+        if key == "command":
+            for command in values:
+                paths.extend(command_paths(command))
+        else:
+            paths.extend(values)
+    return paths
 
 
 def command_paths(command):
@@ -183,19 +262,32 @@ def _skill_dir_below(parts, root_index):
     return None
 
 
-def fingerprints(skill_dirs, home, user_skills_roots, deadline):
+def fingerprints(skill_dirs, home, user_skills_roots, deadline, no_link_roots=()):
     """Deduplicated fingerprints of the first MAX_SKILL_DIRS folders; once time.monotonic() passes deadline, those
-    hashed so far. File links are followed only in user_skills_roots, as discovery does."""
+    hashed so far. File links are followed only in user_skills_roots, as discovery does, and never in no_link_roots,
+    which discovery reads on their own even inside a user root."""
     found = []
     try:
         for skill_dir in unique(skill_dirs)[:MAX_SKILL_DIRS]:
-            follow_file_symlinks, owner_uid = _link_rules(skill_dir, home, user_skills_roots)
+            follow_file_symlinks, owner_uid = _link_rules(skill_dir, home, user_skills_roots, no_link_roots)
             fingerprint = skill_fingerprint.folder_fingerprint(skill_dir, follow_file_symlinks, owner_uid, deadline)
             if fingerprint is not None and fingerprint not in found:
                 found.append(fingerprint)
     except skill_fingerprint.DeadlineExceeded:
         pass
     return found
+
+
+def workspace_roots(cwd):
+    """The repository root above cwd, then cwd; cwd alone outside a repository. A linked worktree's root is the
+    worktree's own folder, not its main checkout's, since the agent and discovery read the worktree's files."""
+    folder = cwd
+    while not engine.file_exists(os.path.join(folder, GIT_ENTRY_NAME)):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return [cwd]
+        folder = parent
+    return unique([folder, cwd])
 
 
 def unique(items):
@@ -206,13 +298,16 @@ def unique(items):
     return kept
 
 
-def _link_rules(skill_dir, home, user_skills_roots):
+def _link_rules(skill_dir, home, user_skills_roots, no_link_roots):
     owner_uid = home_owner_uid(home)
     if skill_fingerprint.IS_WINDOWS or owner_uid is None or owner_uid == 0:
         return False, None
     user_roots = [os.path.realpath(root) for root in user_skills_roots]
+    unlinked_roots = [os.path.realpath(root) for root in no_link_roots]
     folder = os.path.realpath(os.path.dirname(skill_dir))
     for _ in range(skill_fingerprint.WALK_MAX_DEPTH):
+        if any(_is_same_folder(folder, root) for root in unlinked_roots):
+            return False, None
         if any(_is_same_folder(folder, root) for root in user_roots):
             return True, owner_uid
         folder = os.path.dirname(folder)

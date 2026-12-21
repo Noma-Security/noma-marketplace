@@ -1,6 +1,6 @@
 {
   "name": "guardrails",
   "description": "Noma AIDR guardrails for Claude Code (macOS, Linux, Windows)",
-  "version": "2.10.25",
+  "version": "2.10.26",
   "author": { "name": "Noma Security" }
 }

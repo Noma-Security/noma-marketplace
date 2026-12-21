@@ -42,7 +42,8 @@ def tool_call_fingerprints(event, home, copilot_home, deadline=None):
     tool_args = _tool_args(event)
     user_skills_roots = _user_skills_roots(home, copilot_home)
     if event.get("toolName") != SKILL_TOOL_NAME:
-        skill_dirs = skill_folders.path_skill_dirs(_called_paths(tool_args), _cwd(event), home, SKILLS_ROOT_NAMES)
+        skill_dirs = skill_folders.path_skill_dirs(skill_folders.argument_paths(tool_args), _cwd(event), home,
+                                                   SKILLS_ROOT_NAMES)
         return skill_folders.fingerprints(skill_dirs, home, user_skills_roots, deadline)
     found = []
     hashed = []
@@ -244,15 +245,4 @@ def _project_roots(event):
     cwd = _cwd(event)
     if cwd is None:
         return []
-    return skill_folders.unique([engine.git_repository_root(cwd) or cwd, cwd])
-
-
-def _called_paths(tool_args):
-    """Every top-level argument as a path candidate; a command gives its words."""
-    paths = []
-    for key, value in tool_args.items():
-        if key == "command":
-            paths.extend(skill_folders.command_paths(value))
-        else:
-            paths.extend(value if isinstance(value, list) else [value])
-    return paths
+    return skill_folders.workspace_roots(cwd)

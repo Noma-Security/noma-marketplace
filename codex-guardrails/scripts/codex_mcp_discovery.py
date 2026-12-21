@@ -142,6 +142,27 @@ def _project_root_markers(doc):
     return tuple(markers), True
 
 
+def _configured_markers(user_doc, system_doc):
+    """(markers, ok): the user config's project_root_markers, else the system config's, else the default."""
+    for doc in (user_doc, system_doc):
+        markers, ok = _project_root_markers(doc)
+        if not ok or markers is not None:
+            return markers, ok
+    return _DEFAULT_PROJECT_ROOT_MARKERS, True
+
+
+def project_root_markers(codex_home):
+    """The project_root_markers Codex finds a project root by; the default when either config cannot be read or Python
+    has no tomllib (before 3.11), never the other config's markers in place of an unreadable one."""
+    if tomllib is None:
+        return _DEFAULT_PROJECT_ROOT_MARKERS
+    system_path = _system_config_path()
+    system_doc, system_ok = _read_doc(system_path) if system_path else (None, True)
+    user_doc, user_ok = _read_doc(os.path.join(codex_home, CODEX_CONFIG_FILENAME))
+    markers, ok = _configured_markers(user_doc, system_doc)
+    return markers if ok and user_ok and system_ok else _DEFAULT_PROJECT_ROOT_MARKERS
+
+
 def _trust_level(path, trust_map):
     for key in _trust_lookup_keys(path):
         if key in trust_map:
@@ -159,7 +180,7 @@ def _is_trusted(directory, project_root, repo_root, trust_map):
     return False
 
 
-def _project_config_dirs(cwd, markers):
+def project_config_dirs(cwd, markers):
     """Directories from the enclosing project root (nearest ancestor holding a
     marker) down to cwd, root first; cwd alone when no marker is found."""
     if not markers:
@@ -396,20 +417,14 @@ def collect_codex_artifacts(home, cwd):
         trust_map = _trust_map(system_doc)
         trust_map.update(_trust_map(user_doc))
 
-        markers, ok = _project_root_markers(user_doc)
+        markers, ok = _configured_markers(user_doc, system_doc)
         if not ok:
             return [], False
-        if markers is None:
-            markers, ok = _project_root_markers(system_doc)
-            if not ok:
-                return [], False
-        if markers is None:
-            markers = _DEFAULT_PROJECT_ROOT_MARKERS
 
         if isinstance(cwd, str) and cwd != "":
             with timing.span("inventory.project"):
                 absolute_cwd = os.path.abspath(cwd)
-                directories = _project_config_dirs(absolute_cwd, markers)
+                directories = project_config_dirs(absolute_cwd, markers)
                 project_root = directories[0]
                 repo_root = engine.git_repository_root(absolute_cwd)
                 for directory in directories:
