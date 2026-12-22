@@ -181,7 +181,14 @@ def read_stdin():
         return ""
 
 
-def enrich_identity(payload, username):
+# username_source / userIdv2Source values: where the hook found the identity it reports. A directory email
+# carries the name of the directory source it came from (common.directory).
+USERNAME_SOURCE_AGENT_ACCOUNT = "agent_account"
+USERNAME_SOURCE_GIT = "git"
+USERNAME_SOURCE_OS_USER = "os_user"
+
+
+def enrich_identity(payload, username, source=None):
     """Add endpoint identity to a payload, best-effort."""
     try:
         hostname = socket.gethostname()
@@ -192,8 +199,19 @@ def enrich_identity(payload, username):
         payload["hostname"] = hostname
     if username:
         payload["username"] = username
+        if source:
+            payload["username_source"] = source
     debug.log("enriched hostname=" + ("yes" if hostname else "no") +
               " username=" + ("yes" if username else "no"))
+    return payload
+
+
+def add_user_id_v2(payload, username, source):
+    """The directory-first identity, beside the username the hook has always sent (NOM-15442):
+    the backend picks which one a session shows."""
+    if username:
+        payload["userIdv2"] = username
+        payload["userIdv2Source"] = source
     return payload
 
 
@@ -218,18 +236,26 @@ def add_llm_base_url(event, resolve):
 
 
 def resolve_username(sources):
-    """First non-empty identity from ordered (name, resolve) pairs, or "". A
-    resolver that raises is logged and skipped so identity never breaks a hook."""
+    """First non-empty identity from ordered (name, resolve) pairs, or ""."""
+    return resolve_identity(sources)[0]
+
+
+def resolve_identity(sources, field="username"):
+    """(identity, name) of the first non-empty identity from ordered (name, resolve) pairs, or
+    ("", None). A resolver may return (identity, name) to name its own source, as the directory lookup does.
+    A resolver that raises is logged and skipped so identity never breaks a hook."""
     for source, resolve in sources:
         try:
             username = resolve()
         except Exception as e:
-            debug.exc("username lookup (" + source + ")", e)
+            debug.exc(field + " lookup (" + source + ")", e)
             continue
+        if isinstance(username, tuple):
+            username, source = username
         if username:
-            debug.log("username source=" + source)
-            return username
-    return ""
+            debug.log(field + " source=" + source)
+            return username, source
+    return "", None
 
 
 # --- artifact / payload assembly ---------------------------------------------

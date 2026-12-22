@@ -7,6 +7,7 @@ The backend's Copilot-native response is written unchanged by the shared
 transport. Stdlib only; Python 3.6+.
 """
 
+import functools
 import json
 import os
 import sys
@@ -16,10 +17,10 @@ import time
 STARTED = time.monotonic()
 
 try:
-    from common import installed_config, credentials, debug, engine, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, timing, transport
 
 from copilot_mcp_discovery import copilot_home, discover_copilot
 
@@ -28,7 +29,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.6.24"
+HOOK_VERSION = "1.6.25"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/github-copilot/v1/hooks"
 HOOKS_PATH_V2 = "/github-copilot/v2/hooks"
@@ -168,13 +169,18 @@ def normalize(event, argv_event):
 def enrich(event):
     """On userPromptSubmitted, username is the global git user.email when set
     (Copilot never exposes an account email), else the logged-in GitHub login,
-    else the OS user. Every other event carries the OS user, which starts no
+    else the OS user; userIdv2 is the OS directory email, else the
+    OS user (a GitHub login is never an email). Every other event carries the OS user, which starts no
     process: Noma attributes it to the username of its session's prompt."""
+    os_user = (engine.USERNAME_SOURCE_OS_USER, functools.lru_cache(maxsize=None)(credentials.current_user))
     if event.get("hookEventName") == "userPromptSubmitted":
-        sources = (("git", credentials.git_email), ("github", account_login), ("os", credentials.current_user))
+        sources = ((engine.USERNAME_SOURCE_GIT, credentials.git_email),
+                   (engine.USERNAME_SOURCE_AGENT_ACCOUNT, account_login), os_user)
+        identity_sources = ((directory.LOOKUP, directory.directory_identity), os_user)
     else:
-        sources = (("os", credentials.current_user),)
-    return engine.enrich_identity(event, engine.resolve_username(sources))
+        sources = identity_sources = (os_user,)
+    engine.add_user_id_v2(event, *engine.resolve_identity(identity_sources, "userIdv2"))
+    return engine.enrich_identity(event, *engine.resolve_identity(sources))
 
 
 @timing.span("skill_fingerprints")

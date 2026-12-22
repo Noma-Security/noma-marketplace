@@ -45,7 +45,7 @@ Supported surfaces: the GitHub Copilot CLI, and Copilot chat in VS Code 1.134 or
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/copilot-guardrails-debug.log` |
 | `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 
-On `userPromptSubmitted` the reported `username` is the global `git config user.email` when set (Copilot exposes no account email), else the logged-in GitHub login from Copilot's `config.json`, else the OS username. Every other event reports the OS username, so it starts no `git` process, and Noma attributes it to the username of its session's last prompt.
+On `userPromptSubmitted` the reported `username` is the global `git config user.email` when set (Copilot exposes no account email), else the logged-in GitHub login from Copilot's `config.json`, else the OS username. The payload names that value's source in `username_source` (`agent_account`, `git` or `os_user`), and also carries `userIdv2`: the OS directory email (on macOS the Kandji Passport or Jamf Connect login account, then the `dscl` EMailAddress; on Windows the UPN, then the Entra identity cache, then the workplace-join email), else the OS username (never the GitHub login), with its source in `userIdv2Source` (the directory location, `macos_dscl_email`, `kandji_passport`, `jamf_connect_oidc`, `windows_upn`, `entra_identity_cache` or `entra_workplace_join`; else `os_user`). Every other event reports the OS username, so it starts no `git` process, and Noma attributes it to the username of its session's last prompt.
 
 ### Operating system credential store
 

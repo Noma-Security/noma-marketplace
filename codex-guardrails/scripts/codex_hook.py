@@ -8,6 +8,7 @@ the shared transport. Stdlib only; Python 3.6+.
 """
 
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -24,10 +25,10 @@ except ImportError:  # Python < 3.11: the top-level line scan below is the fallb
     tomllib = None
 
 try:
-    from common import installed_config, credentials, debug, engine, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, timing, transport
 
 from codex_mcp_discovery import (
     CODEX_CONFIG_FILENAME, _codex_home, _read_doc, _system_config_path, collect_codex_artifacts,
@@ -38,7 +39,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.21"
+HOOK_VERSION = "2.8.22"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
@@ -302,14 +303,19 @@ def _event_cwd(event):
 @timing.span("identity")
 def enrich(event):
     """On UserPromptSubmit, username is the ChatGPT account email when logged in,
-    else the global git user.email, else the OS username. Every other event
+    else the global git user.email, else the OS username; userIdv2 is
+    the OS directory email, else the account email, else the OS username. Every other event
     carries the OS username, which reads no file and starts no process: Noma
     attributes it to the username of its session's prompt."""
+    os_user = (engine.USERNAME_SOURCE_OS_USER, functools.lru_cache(maxsize=None)(credentials.current_user))
     if event.get("hook_event_name") == "UserPromptSubmit":
-        sources = (("account", account_email), ("git", credentials.git_email), ("os", credentials.current_user))
+        account = (engine.USERNAME_SOURCE_AGENT_ACCOUNT, functools.lru_cache(maxsize=None)(account_email))
+        sources = (account, (engine.USERNAME_SOURCE_GIT, credentials.git_email), os_user)
+        identity_sources = ((directory.LOOKUP, directory.directory_identity), account, os_user)
     else:
-        sources = (("os", credentials.current_user),)
-    return engine.enrich_identity(event, engine.resolve_username(sources))
+        sources = identity_sources = (os_user,)
+    engine.add_user_id_v2(event, *engine.resolve_identity(identity_sources, "userIdv2"))
+    return engine.enrich_identity(event, *engine.resolve_identity(sources))
 
 
 @timing.span("inventory")

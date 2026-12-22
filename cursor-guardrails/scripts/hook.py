@@ -28,10 +28,10 @@ import time
 STARTED = time.monotonic()
 
 try:
-    from common import installed_config, engine, credentials, transport, debug, timing
+    from common import installed_config, engine, credentials, directory, transport, debug, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, engine, credentials, transport, debug, timing
+    from common import installed_config, engine, credentials, directory, transport, debug, timing
 
 from cursor_mcp_discovery import discover_cursor
 
@@ -43,7 +43,7 @@ timing.start(STARTED)
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.7.24"
+HOOK_VERSION = "1.7.25"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
@@ -159,8 +159,19 @@ def llm_base_url(event):
 
 
 @timing.span("identity")
-def enrich(payload):
-    """Add the hostname to the payload dict (best-effort, never raises)."""
+def enrich(payload, prompt=False):
+    """Add the hostname, and userIdv2: on a prompt the OS directory email, else
+    Cursor's own user_email, else the OS user; on other events the OS user, so they
+    start no directory process (best-effort, never raises)."""
+    os_user = (engine.USERNAME_SOURCE_OS_USER, credentials.current_user)
+    if prompt:
+        user_email = payload.get("user_email")
+        sources = ((directory.LOOKUP, directory.directory_identity),
+                   (engine.USERNAME_SOURCE_AGENT_ACCOUNT, lambda: user_email if isinstance(user_email, str) else ""),
+                   os_user)
+    else:
+        sources = (os_user,)
+    engine.add_user_id_v2(payload, *engine.resolve_identity(sources, "userIdv2"))
     return engine.enrich_identity(payload, None)
 
 
@@ -242,7 +253,7 @@ def main():
         engine.add_llm_base_url(event, lambda: llm_base_url(event))
         debug.log("event beforeSubmitPrompt; building MCP inventory")
         home = os.environ.get("HOME") or os.path.expanduser("~")
-        payload = enrich(attach_mcp_inventory(event, home))
+        payload = enrich(attach_mcp_inventory(event, home), prompt=True)
         debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
         with timing.span("serialize"):
             payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

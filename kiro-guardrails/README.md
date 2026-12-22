@@ -73,7 +73,7 @@ Kiro runs hooks with the environment of the Kiro process; set these variables wh
 
 ### Identity
 
-Every event carries the OS username and hostname. `UserPromptSubmit` also resolves the account email, and Noma attributes the session's later events to it: the signed-in Kiro account from `kiro-cli whoami` when the CLI is installed, else the same account lookup made with Kiro IDE's own sign-in (the hook reads the IDE's token from `~/.aws/sso/cache/kiro-auth-token.json` and sends it only to Kiro's management endpoint, never to Noma), else the OS directory record (`dscl` on macOS, `whoami /upn` on Windows), else the global `git config user.email`.
+Every event carries the OS username and hostname. `UserPromptSubmit` also resolves the account email, and Noma attributes the session's later events to it: the signed-in Kiro account from `kiro-cli whoami` when the CLI is installed, else the same account lookup made with Kiro IDE's own sign-in (the hook reads the IDE's token from `~/.aws/sso/cache/kiro-auth-token.json` and sends it only to Kiro's management endpoint, never to Noma), else the OS directory email (on macOS the Kandji Passport or Jamf Connect login account, then the `dscl` EMailAddress; on Windows the UPN, then the Entra identity cache, then the workplace-join email), else the global `git config user.email`; `email_source` names which (`agent_account`, the directory location (`macos_dscl_email`, `kandji_passport`, `jamf_connect_oidc`, `windows_upn`, `entra_identity_cache` or `entra_workplace_join`) or `git`). The prompt also carries `userIdv2`: the OS directory email, else the Kiro account email, else the OS username, with its source in `userIdv2Source`.
 
 ### Credential
 

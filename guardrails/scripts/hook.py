@@ -17,6 +17,7 @@ common package carries the same constraint; see common/).
 """
 
 import collections
+import functools
 import json
 import os
 import re
@@ -27,10 +28,10 @@ import time
 STARTED = time.monotonic()
 
 try:
-    from common import installed_config, engine, credentials, transport, debug, redaction, timing
+    from common import installed_config, engine, credentials, directory, transport, debug, redaction, timing
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, engine, credentials, transport, debug, redaction, timing
+    from common import installed_config, engine, credentials, directory, transport, debug, redaction, timing
 
 from mcp_discovery import MANAGED_SETTINGS_PATHS, discover_claude_code
 
@@ -41,7 +42,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.26"
+HOOK_VERSION = "2.10.27"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -221,12 +222,21 @@ def wsl_llm_base_url(wsl, local_cwd):
 
 
 @timing.span("identity")
-def enrich(payload):
+def enrich(payload, prompt=False):
     """Add hostname/username to the payload dict (best-effort, never raises).
 
     username is the Claude account email when the user is logged in, else the
-    OS username. A WSL session takes the Windows user's identity too."""
-    return engine.enrich_identity(payload, account_email() or credentials.current_user())
+    OS username. On a prompt, userIdv2 puts the OS directory email first;
+    other events carry the OS username, so they start no directory process. A WSL
+    session takes the Windows user's identity too."""
+    account = (engine.USERNAME_SOURCE_AGENT_ACCOUNT, functools.lru_cache(maxsize=None)(account_email))
+    os_user = (engine.USERNAME_SOURCE_OS_USER, functools.lru_cache(maxsize=None)(credentials.current_user))
+    if prompt:
+        identity_sources = ((directory.LOOKUP, directory.directory_identity), account, os_user)
+    else:
+        identity_sources = (os_user,)
+    engine.add_user_id_v2(payload, *engine.resolve_identity(identity_sources, "userIdv2"))
+    return engine.enrich_identity(payload, *engine.resolve_identity((account, os_user)))
 
 
 def transcript_file(event):
@@ -484,7 +494,7 @@ def main():
     if event is not None and event.get("hook_event_name") == "UserPromptSubmit":
         add_mentioned_files(event, wsl)
         add_prompt_images(event, wsl)
-        payload = enrich(with_inventory(event, local, wsl))
+        payload = enrich(with_inventory(event, local, wsl), prompt=True)
         with timing.span("serialize"):
             payload_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     elif event is not None:

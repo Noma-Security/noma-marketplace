@@ -14,6 +14,7 @@ Python 3.6+.
 """
 
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -27,10 +28,10 @@ import urllib.parse
 STARTED = time.monotonic()
 
 try:
-    from common import installed_config, credentials, debug, engine, http_senders, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, http_senders, timing, transport
 except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from common import installed_config, credentials, debug, engine, http_senders, timing, transport
+    from common import installed_config, credentials, directory, debug, engine, http_senders, timing, transport
 
 from kiro_mcp_discovery import discover_kiro, kiro_home
 
@@ -38,7 +39,7 @@ timing.start(STARTED)
 
 
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.3.23"
+HOOK_VERSION = "1.3.24"
 timing.mark("hook_version", HOOK_VERSION)
 # Kiro has one route: it takes the ingestion key (bare), or the per-endpoint JWT or MDM broker key (Bearer).
 HOOKS_PATH = "/kiro/v1/hooks"
@@ -324,58 +325,56 @@ def ide_token_email(timeout=WHOAMI_TIMEOUT_SECONDS):
     return email if isinstance(email, str) else ""
 
 
-def directory_email(timeout=WHOAMI_TIMEOUT_SECONDS):
-    """The OS directory's email for the current user: macOS `dscl` (populated
-    by MDM / Platform SSO enrolment), Windows `whoami /upn`. "" elsewhere or
-    when unset."""
-    user = credentials.current_user()
-    if sys.platform == "darwin" and user:
-        out = _run(["dscl", ".", "-read", "/Users/" + user, "EMailAddress"], timeout)
-        for line in out.splitlines():
-            if line.startswith("EMailAddress:"):
-                return line.split(":", 1)[1].strip()
-        return ""
-    if sys.platform.startswith("win"):
-        out = _run(["whoami", "/upn"], timeout).strip()
-        return out if "@" in out else ""
-    return ""
-
-
 def git_email(timeout=WHOAMI_TIMEOUT_SECONDS):
     """credentials.git_email under the identity deadline instead of its own 5 s."""
     return _run(["git", "config", "--global", "--default", "", "--get", "user.email"], timeout).strip()
 
 
-@timing.span("identity")
 def account_email():
-    """Email for every UserPromptSubmit: the Kiro sign-in (kiro-cli, else the
-    IDE's own token), else the OS directory, else the global git identity,
-    else "" (the backend then falls
-    back to the OS username every event carries). The lookups share one
-    IDENTITY_BUDGET_SECONDS deadline; one that would start with less than
+    return account_identities()[0][0]
+
+
+@timing.span("identity")
+def account_identities():
+    """((email, source), (userIdv2, source)) for every UserPromptSubmit.
+    email: the Kiro sign-in (kiro-cli, else the IDE's own token), else the OS
+    directory, else the global git identity, else "" (the backend then falls
+    back to the OS username every event carries). userIdv2: the OS
+    directory, else the Kiro sign-in, else the IDE token, else the OS username.
+    Each lookup runs at most once. The directory runs first, under common.directory's
+    own cap, so slow network lookups never skip it; the rest share one
+    IDENTITY_BUDGET_SECONDS deadline, and one that would start with less than
     MIN_LOOKUP_SECONDS left is skipped."""
+    try:
+        directory_value, directory_name = directory.directory_identity()
+    except Exception as e:
+        debug.exc("directory lookup", e)
+        directory_value, directory_name = "", None
     deadline = time.monotonic() + IDENTITY_BUDGET_SECONDS
 
-    def bounded(name, lookup):
+    def bounded(name, source, lookup):
         def resolve():
             remaining = deadline - time.monotonic()
             if remaining < MIN_LOOKUP_SECONDS:
                 debug.log("identity budget spent; skipping " + name)
                 return ""
             return lookup(remaining)
-        return name, resolve
+        return source, functools.lru_cache(maxsize=None)(resolve)
 
-    return engine.resolve_username((bounded("kiro", whoami_email),
-                                    bounded("ide", ide_token_email),
-                                    bounded("directory", directory_email),
-                                    bounded("git", git_email)))
+    kiro = bounded("kiro", engine.USERNAME_SOURCE_AGENT_ACCOUNT, whoami_email)
+    ide = bounded("ide", engine.USERNAME_SOURCE_AGENT_ACCOUNT, ide_token_email)
+    directory_source = (directory_name or directory.LOOKUP, lambda: directory_value)
+    git = bounded("git", engine.USERNAME_SOURCE_GIT, git_email)
+    os_user = (engine.USERNAME_SOURCE_OS_USER, credentials.current_user)
+    return (engine.resolve_identity((kiro, ide, directory_source, git), "email"),
+            engine.resolve_identity((directory_source, kiro, ide, os_user), "userIdv2"))
 
 
 @timing.span("identity")
 def enrich(event):
     """Every event carries the OS user; the email travels on UserPromptSubmit
     only, and the backend caches it per session, sliding its TTL on each event."""
-    return engine.enrich_identity(event, credentials.current_user())
+    return engine.enrich_identity(event, credentials.current_user(), engine.USERNAME_SOURCE_OS_USER)
 
 
 # --- skills: the folders a tool call touches or a prompt types ---------------------
@@ -484,9 +483,11 @@ def main():
         debug.log("event UserPromptSubmit; building MCP inventory")
         payload = engine.build_payload(event, discover_kiro, home, event.get("cwd", ""))
         debug.log("MCP inventory: " + str(len(payload.get("mcp_artifacts") or [])) + " artifact(s)")
-        email = account_email()
+        (email, email_source), user_id_v2 = account_identities()
         if email:
             payload["email"] = email
+            payload["email_source"] = email_source
+        engine.add_user_id_v2(payload, *user_id_v2)
     else:
         debug.log("event " + str(event_name) + "; no inventory")
         payload = event
