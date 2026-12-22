@@ -6,6 +6,9 @@ itself, so nothing runs on the endpoint: no Python, no scripts. Copilot's raw ev
 each hook names its event in `x-noma-hook-event-name` and sends this plugin's version, with `+http`, in
 `x-noma-hook-version`.
 
+Assisted Permissions denials are not reported: with no script on the endpoint, nothing reads the session
+transcript, where Copilot records them. The `copilot-guardrails` plugin reports them.
+
 ## Setup
 
 1. Create a Noma API key with the `github_copilot_hooks` scope and expose it to Copilot as `NOMA_API_KEY`.

@@ -21,7 +21,6 @@ import json
 import os
 import re
 import sys
-import threading
 import time
 
 # Before the common import, so its cost counts as startup.
@@ -33,6 +32,7 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from common import installed_config, engine, credentials, directory, transport, debug, timing
 
+import cursor_app_state
 from cursor_mcp_discovery import discover_cursor
 
 NoLlmBaseUrl = engine.NoLlmBaseUrl
@@ -43,7 +43,7 @@ timing.start(STARTED)
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.7.25"
+HOOK_VERSION = "1.8.0"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
@@ -58,8 +58,6 @@ CURSOR_CLI_VERSION = re.compile(r"^\d{4}\.\d{1,2}\.\d{1,2}")
 IDE_STATE_KEY = ("src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl"
                  ".persistentStorage.applicationUser")
 IDE_ADMIN_KEY = "adminSettings.cached"
-# Wall-clock cap on reading those rows: a slow disk must not delay the prompt.
-IDE_LOOKUP_TIMEOUT_SECONDS = 0.5
 # Wall-clock cap on finding and hashing the skill folders of one event; later folders go unsent.
 SKILL_FINGERPRINT_BUDGET_SECONDS = 0.2
 SKILL_EVENTS = ("preToolUse", "beforeReadFile", "beforeShellExecution", "beforeMCPExecution", "beforeSubmitPrompt")
@@ -69,29 +67,8 @@ TOOLS_WITH_OWN_EVENT = ("Read", "Shell")
 MCP_TOOL_PREFIX = "MCP:"
 
 
-def ide_state_db(home):
-    """The Cursor IDE's global state database under the OS's app-data root."""
-    if sys.platform == "darwin":
-        base = os.path.join(home, "Library", "Application Support")
-    elif sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-    return os.path.join(base, "Cursor", "User", "globalStorage", "state.vscdb")
-
-
 def _ide_items(path, keys):
-    """_read_ide_items, or None when it takes longer than IDE_LOOKUP_TIMEOUT_SECONDS.
-    ponytail: an abandoned read finishes in its daemon thread and dies with the process."""
-    result = []
-    worker = threading.Thread(target=lambda: result.append(_read_ide_items(path, keys)))
-    worker.daemon = True
-    worker.start()
-    worker.join(IDE_LOOKUP_TIMEOUT_SECONDS)
-    if worker.is_alive():
-        debug.log("cursor state read: gave up after " + str(IDE_LOOKUP_TIMEOUT_SECONDS) + "s")
-        return None
-    return result[0] if result else None
+    return cursor_app_state.capped(lambda: _read_ide_items(path, keys))
 
 
 def _read_ide_items(path, keys):
@@ -122,6 +99,43 @@ def _read_ide_items(path, keys):
     return items
 
 
+def is_cursor_cli(event):
+    version = event.get("cursor_version")
+    return bool(os.environ.get("CURSOR_INVOKED_AS")) or (isinstance(version, str) and bool(CURSOR_CLI_VERSION.match(version)))
+
+
+def _remaining(total_seconds):
+    return total_seconds - (time.monotonic() - STARTED)
+
+
+def send_auto_review_blocks(body, api_key, key_scope):
+    """POST the blocks as one nomaBuiltinMonitorDenials event; the response is never printed, so
+    stop stays unanswered."""
+    denials = body["denials"]
+    body = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    debug.log("sending " + str(len(denials)) + " auto-review block(s)")
+    discard = lambda response: None  # noqa: E731
+    budget = _remaining(transport.BUDGET_SECONDS)
+    if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
+        return transport.post(body, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="", on_response=discard,
+                              budget_seconds=budget)
+    return transport.post(body, api_key, NOMA_API_URL, HOOKS_PATH, on_response=discard, budget_seconds=budget)
+
+
+def handle_stop(event, api_key, key_scope):
+    """The backend has no use for stop itself, only for the Auto-review blocks of its turn. Only the
+    desktop app has Auto-review logs; cursor-agent's stop sends nothing."""
+    if is_cursor_cli(event):
+        return 0
+    # Imported here so every other event skips its load time.
+    import cursor_builtin_monitor
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    denials = cursor_builtin_monitor.auto_review_blocks(event, home)
+    if not denials:
+        return 0
+    return send_auto_review_blocks(cursor_builtin_monitor.denials_request(enrich(event), denials), api_key, key_scope)
+
+
 def llm_base_url(event):
     """Base URL the Cursor IDE is configured to use for this prompt's model, NoLlmBaseUrl.DEFAULT
     when none is set and Cursor uses its own or a provider's built-in endpoint, or
@@ -134,12 +148,11 @@ def llm_base_url(event):
     route, not proof of the call. cursor-agent has no base-URL setting and reports none.
     ponytail: resolved for the prompt's model; the backend applies it to the whole
     conversation, so a subagent on another model inherits it."""
-    version = event.get("cursor_version")
-    if os.environ.get("CURSOR_INVOKED_AS") or (isinstance(version, str) and CURSOR_CLI_VERSION.match(version)):
+    if is_cursor_cli(event):
         return NoLlmBaseUrl.DEFAULT
     home = os.environ.get("HOME") or os.path.expanduser("~")
     with timing.span("ide_state"):
-        items = _ide_items(ide_state_db(home), (IDE_STATE_KEY, IDE_ADMIN_KEY))
+        items = _ide_items(cursor_app_state.ide_state_db(home), (IDE_STATE_KEY, IDE_ADMIN_KEY))
     if items is None:
         return NoLlmBaseUrl.NOT_RESOLVED
     state = items.get(IDE_STATE_KEY) or {}
@@ -241,6 +254,9 @@ def main():
     except Exception as e:
         debug.exc("stdin JSON parse", e)
         event = None
+
+    if event is not None and event.get("hook_event_name") == "stop":
+        return handle_stop(event, api_key, key_scope)
 
     if event is not None and reports_skills(event):
         add_skill_fingerprints(event)

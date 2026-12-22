@@ -48,6 +48,12 @@
         "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
         "timeout": 35
       }
+    ],
+    "stop": [
+      {
+        "command": "uv run --no-project ${CURSOR_PLUGIN_ROOT}/scripts/hook.py",
+        "timeout": 35
+      }
     ]
   }
 }

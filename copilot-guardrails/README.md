@@ -15,6 +15,8 @@ For more details, visit [noma.security](https://noma.security).
 | `postToolUse` | Tool name, arguments, and result | Allow or block |
 | `agentStop` | Final assistant response, read from the session transcript at the path Copilot provides in `transcriptPath` | Allow or flag the detection reason |
 
+At `agentStop` the hook also reads the turn's Assisted Permissions denials from the same transcript (calls the judge held for approval that were then denied) and adds them to the `agentStop` request as `builtinMonitorDenials`, with each call's tool name, arguments and the judge's rationale. Noma reports each one as a "Built-in monitor trigger" policy violation; the denials never change `agentStop`'s answer. A turn that ends without `agentStop` (aborted) is not reported.
+
 ## Prerequisites
 
 - GitHub Copilot CLI ≥ 1.0.78 with plugin hooks, or Copilot chat in VS Code ≥ 1.134 on the Copilot harness (the default for new sessions since VS Code 1.143)

@@ -22,6 +22,7 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from common import installed_config, credentials, directory, debug, engine, timing, transport
 
+import copilot_transcript
 from copilot_mcp_discovery import copilot_home, discover_copilot
 
 timing.start(STARTED)
@@ -29,7 +30,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.6.25"
+HOOK_VERSION = "1.7.0"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/github-copilot/v1/hooks"
 HOOKS_PATH_V2 = "/github-copilot/v2/hooks"
@@ -99,28 +100,12 @@ def plugin_version():
     version = manifest.get("version") if engine.is_object(manifest) else None
     return version if isinstance(version, str) else ""
 
-TRANSCRIPT_TAIL_BYTES = 1024 * 1024
-
-
-@timing.span("transcript_tail")
-def _transcript_tail(transcript_path):
-    """Whole JSONL records from the end of the file, at most TRANSCRIPT_TAIL_BYTES.
-    One byte before the window is read to tell a record boundary from a cut record."""
-    size = os.path.getsize(transcript_path)
-    start = max(size - TRANSCRIPT_TAIL_BYTES - 1, 0)
-    with open(transcript_path, "rb") as f:
-        f.seek(start)
-        raw = f.read()
-    if start > 0:
-        raw = raw[1:] if raw[:1] == b"\n" else raw.split(b"\n", 1)[-1]
-    return raw
-
 
 def last_assistant_message(transcript_path):
     """Final response text from Copilot's session events.jsonl: agentStop hands the
     hook only its path. Tool-call-only turns carry content "" and are skipped."""
     try:
-        raw = _transcript_tail(transcript_path)
+        raw = copilot_transcript.transcript_tail(transcript_path)
     except Exception as e:
         debug.exc("transcript read " + str(transcript_path), e)
         return ""
@@ -155,6 +140,16 @@ def add_last_assistant_message(event):
     if message:
         event["lastAssistantMessage"] = message
     return event
+
+
+def add_builtin_monitor_denials(event):
+    """Attach the Assisted Permissions denials of the turn this agentStop closes, so they reach Noma
+    in agentStop's own request."""
+    # Imported here so every other event skips its load time.
+    import copilot_builtin_monitor
+    denials = copilot_builtin_monitor.judge_denials(event)
+    if denials:
+        event[copilot_builtin_monitor.DENIALS_FIELD] = denials
 
 
 def normalize(event, argv_event):
@@ -228,6 +223,7 @@ def main():
         debug.log("event " + str(event.get("hookEventName")) + "; no inventory")
         if event.get("hookEventName") == "agentStop":
             event = add_last_assistant_message(event)
+            add_builtin_monitor_denials(event)
         elif event.get("hookEventName") == "preToolUse":
             add_skill_fingerprints(event)
         payload = enrich(event)

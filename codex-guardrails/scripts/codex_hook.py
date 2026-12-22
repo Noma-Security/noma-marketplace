@@ -39,7 +39,7 @@ timing.start(STARTED)
 
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .codex-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.8.22"
+HOOK_VERSION = "2.9.0"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/codex/v1/hooks"
 HOOKS_PATH_V2 = "/codex/v2/hooks"
@@ -72,6 +72,40 @@ CODEX_KEYRING_ACCOUNT_PREFIX = "cli|"
 OPENAI_PROVIDER = "openai"
 OSS_PROVIDERS = ("ollama", "lmstudio")
 SESSION_META_MAX_BYTES = 1024 * 1024
+
+# Codex reports auto-review (guardian) denials only as the denied call's tool output in the
+# session transcript (codex-rs/prompts/src/guardian_instructions.rs, render_guardian_rejection).
+AUTO_REVIEW_DENIALS_EVENT = "NomaAutoReviewDenials"
+TRANSCRIPT_ONLY_EVENTS = ("SubagentStop", "Interrupt")
+REVIEWER_DENIAL_PREFIX = "This action was rejected due to unacceptable risk."
+REVIEWER_NETWORK_DENIAL = "automatic approval review denied the action"
+REASON_LABEL = "Reason: "
+AUTO_REVIEWERS = ("auto_review", "guardian_subagent")
+TRANSCRIPT_WINDOW_BYTES = 4 * 1024 * 1024
+MAX_DENIALS = 50
+# Codex caps Interrupt hooks at 3 s; this still leaves each transport attempt MIN_ATTEMPT_SECONDS after startup.
+INTERRUPT_BUDGET_SECONDS = 2.7
+TURN_START_EVENTS = ("task_started", "turn_started")
+TURN_END_EVENTS = ("task_complete", "turn_complete", "turn_aborted")
+CALL_ITEMS = ("function_call", "custom_tool_call")
+OUTPUT_ITEMS = ("function_call_output", "custom_tool_call_output")
+TRANSCRIPT_LINE_HINTS = (b"turn_context", b"_started", b"_complete", b"turn_aborted", b"function_call", b"tool_call")
+MCP_PREFIX = "mcp__"
+# Code mode (every current model's tool_mode) runs tools from a JavaScript `exec` call. The nested call
+# ids PreToolUse reports never reach the transcript, so a code-mode denial anchors on the `exec` call.
+CODE_MODE_TOOL = "exec"
+CODE_MODE_SCRIPT_ERROR = "Script error:"
+CODE_MODE_SCRIPT_FAILED = "Script failed"
+CODE_MODE_REJECTION_RE = re.compile(
+    r'Rejected\(\\*"(This action was rejected due to unacceptable risk\.|' + REVIEWER_NETWORK_DENIAL + ")")
+CODE_MODE_REASON_RE = re.compile(r'(?:\\+n|\n)Reason: (.*?)(?:\\+n|\n|\\*"\)|$)', re.S)
+CODE_MODE_FAILED_TOOL_RE = re.compile(r"([A-Za-z_][\w.]*) failed:")
+CODE_MODE_EXEC_CMD_RE = re.compile(r'exec_command\(\s*\{\s*cmd\s*:\s*("(?:[^"\\]|\\.)*")(?=\s*[,}])')
+CODE_MODE_EXEC_CALL_RE = re.compile(r"\bexec_command\s*\(")
+CODE_MODE_HOOK_NAMES = {"exec_command": "Bash", "apply_patch": "apply_patch"}
+DENIAL_CONTEXT_FIELDS = ("session_id", "turn_id", "cwd", "model", "permission_mode", "transcript_path",
+                         "agent_id", "agent_type", "username", "username_source", "userIdv2", "userIdv2Source",
+                         "hostname", "hook_version", "llm_base_url")
 
 def _jwt_claims(token):
     """Unverified payload of a JWT, or None. Verification is not needed: the
@@ -362,6 +396,235 @@ def add_skill_fingerprints(event):
         event[field] = value
 
 
+def _transcript_window(path):
+    """Whole JSONL lines from the end of the transcript, at most TRANSCRIPT_WINDOW_BYTES.
+    One byte before the window is read to tell a line boundary from a cut line."""
+    with open(path, "rb") as f:
+        start = max(f.seek(0, os.SEEK_END) - TRANSCRIPT_WINDOW_BYTES - 1, 0)
+        f.seek(start)
+        raw = f.read()
+    if start > 0:
+        raw = raw[1:] if raw[:1] == b"\n" else raw.split(b"\n", 1)[-1]
+    return raw
+
+
+def _turn_marker(kind, payload):
+    """(starts the turn, turn id) for a turn boundary line, else None."""
+    if kind == "turn_context":
+        return False, payload.get("turn_id")
+    if kind == "event_msg" and payload.get("type") in TURN_START_EVENTS:
+        return True, payload.get("turn_id")
+    if kind == "event_msg" and payload.get("type") in TURN_END_EVENTS:
+        return False, payload.get("turn_id")
+    return None
+
+
+def turn_records(raw, turn_id):
+    """The (type, payload) transcript records of one turn, oldest first, and whether its start was
+    in the window. Reads backwards and stops at the turn's start or at another turn's marker."""
+    records = []
+    for line in reversed(raw.split(b"\n")):
+        if not any(hint in line for hint in TRANSCRIPT_LINE_HINTS):
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8", "replace"))
+        except Exception:
+            continue
+        payload = entry.get("payload") if engine.is_object(entry) else None
+        if not engine.is_object(payload):
+            continue
+        kind = entry.get("type")
+        marker = _turn_marker(kind, payload)
+        if marker and isinstance(marker[1], str) and marker[1] and marker[1] != turn_id:
+            return records[::-1], False
+        records.append((kind, payload))
+        if marker and marker[0] and marker[1] == turn_id:
+            return records[::-1], True
+    return records[::-1], False
+
+
+def _output_text(output):
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        return "".join(item.get("text", "") for item in output
+                       if engine.is_object(item) and isinstance(item.get("text"), str))
+    return ""
+
+
+def denial_reason(output):
+    """The reviewer's rationale when the tool output is an auto-review denial ("" when it gave
+    none), else None. Only the start of the whole output counts, so printed text never matches."""
+    text = _output_text(output)
+    if text.startswith(REVIEWER_DENIAL_PREFIX):
+        rest = text[len(REVIEWER_DENIAL_PREFIX):].lstrip("\n")
+        return rest[len(REASON_LABEL):].split("\n", 1)[0].strip() if rest.startswith(REASON_LABEL) else ""
+    if text.strip() == REVIEWER_NETWORK_DENIAL:
+        return ""
+    return None
+
+
+def _code_mode_error(output):
+    """Codex's own error for a failed script, never text the script printed before it."""
+    if isinstance(output, list):
+        texts = [item.get("text") for item in output if engine.is_object(item) and isinstance(item.get("text"), str)]
+        if len(texts) >= 2 and texts[0].startswith(CODE_MODE_SCRIPT_FAILED) and texts[-1].startswith(CODE_MODE_SCRIPT_ERROR):
+            return texts[-1]
+        return None
+    if isinstance(output, str) and output.startswith(CODE_MODE_SCRIPT_FAILED):
+        start = output.rfind(CODE_MODE_SCRIPT_ERROR)
+        return output[start:] if start >= 0 else None
+    return None
+
+
+def code_mode_denial(output):
+    """(nested tool, rationale) when a code-mode script failed on an auto-review denial, else None.
+    Code mode records only the outer `exec` call; a nested call's rejection is Debug-escaped inside
+    the script error, e.g. `exec_command failed: ... Rejected(\\"This action ...\\\\nReason: ...`."""
+    error = _code_mode_error(output)
+    if error is None:
+        return None
+    rejection = CODE_MODE_REJECTION_RE.search(error)
+    if rejection is None:
+        return None
+    tool = CODE_MODE_FAILED_TOOL_RE.search(error, 0, rejection.start())
+    if rejection.group(1) == REVIEWER_NETWORK_DENIAL:
+        return (tool.group(1) if tool else ""), ""
+    reason = CODE_MODE_REASON_RE.match(error, rejection.end())
+    rationale = re.sub(r'\\+(["\\])', r"\1", reason.group(1)).strip() if reason else ""
+    return (tool.group(1) if tool else ""), rationale
+
+
+def code_mode_hook_tool(nested, call):
+    """(tool_name, tool_input) for a nested call of a code-mode script, shaped like its PreToolUse
+    where the script source allows; otherwise the script itself is the input."""
+    script = call.get("input") if isinstance(call.get("input"), str) else ""
+    if nested == "exec_command":
+        # The error does not name the failed call, so a command is named only when every call runs the same one.
+        commands = set()
+        for literal in CODE_MODE_EXEC_CMD_RE.findall(script):
+            try:
+                command = json.loads(literal)
+            except Exception:
+                command = None
+            commands.add(command if isinstance(command, str) else None)
+        if len(commands) == 1 and None not in commands and \
+                len(CODE_MODE_EXEC_CALL_RE.findall(script)) == len(CODE_MODE_EXEC_CMD_RE.findall(script)):
+            return "Bash", {"command": commands.pop()}
+        return "Bash", script
+    return CODE_MODE_HOOK_NAMES.get(nested, nested or CODE_MODE_TOOL), script
+
+
+def _json_or_raw(raw):
+    if not isinstance(raw, str) or raw.strip() == "":
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return raw
+
+
+def hook_tool(call):
+    """(tool_name, tool_input) as Codex shapes them for PreToolUse (codex-rs/core/src/tools/handlers)."""
+    name = call.get("name") if isinstance(call.get("name"), str) else ""
+    if call.get("type") == "custom_tool_call":
+        raw = call.get("input") if isinstance(call.get("input"), str) else ""
+        return name, ({"command": raw} if name == "apply_patch" else raw)
+    args = _json_or_raw(call.get("arguments"))
+    if name == "exec_command" and engine.is_object(args) and isinstance(args.get("cmd"), str):
+        return "Bash", {"command": args["cmd"]}
+    namespace = call.get("namespace")
+    if isinstance(namespace, str) and namespace:
+        name = namespace.rstrip("_") + "__" + name.lstrip("_")
+        return (name if name.startswith(MCP_PREFIX) else MCP_PREFIX + name), args
+    return name, args
+
+
+def find_auto_review_denials(records, turn_id):
+    """Denials in a turn's records. A turn whose context names another reviewer has none; a turn
+    whose context line is outside the window relies on the denial text alone."""
+    reviewer = None
+    calls = {}
+    denials = []
+    unmatched = 0
+    for kind, payload in records:
+        if kind == "turn_context" and payload.get("turn_id") == turn_id:
+            reviewer = payload.get("approvals_reviewer")
+            continue
+        call_id = payload.get("call_id")
+        if kind != "response_item" or not isinstance(call_id, str) or not call_id:
+            continue
+        if payload.get("type") in CALL_ITEMS:
+            calls[call_id] = payload
+            continue
+        if payload.get("type") not in OUTPUT_ITEMS:
+            continue
+        call = calls.get(call_id)
+        if call is not None and call.get("type") == "custom_tool_call" and call.get("name") == CODE_MODE_TOOL:
+            found = code_mode_denial(payload.get("output"))
+            if found is None:
+                continue
+            nested, reason = found
+            tool_name, tool_input = code_mode_hook_tool(nested, call)
+        else:
+            reason = denial_reason(payload.get("output"))
+            if reason is None:
+                continue
+            if call is None:
+                unmatched += 1
+                continue
+            tool_name, tool_input = hook_tool(call)
+        denial = {"tool_use_id": call_id, "tool_name": tool_name, "tool_input": tool_input, "turn_id": turn_id}
+        if reason:
+            denial["reason"] = reason
+        denials.append(denial)
+    if reviewer is not None and reviewer not in AUTO_REVIEWERS:
+        return []
+    if unmatched:
+        debug.log("auto-review denials without their call in the window: " + str(unmatched))
+    return denials[:MAX_DENIALS]
+
+
+@timing.span("auto_review")
+def auto_review_denials(event):
+    """Auto-review denials of the turn this turn-end event closes, read from its transcript."""
+    key = "agent_transcript_path" if event.get("hook_event_name") == "SubagentStop" else "transcript_path"
+    path, turn_id = event.get(key), event.get("turn_id")
+    if not isinstance(path, str) or not path or not isinstance(turn_id, str) or not turn_id:
+        return []
+    try:
+        raw = _transcript_window(path)
+    except Exception as e:
+        debug.exc("transcript read", e)
+        return []
+    records, started = turn_records(raw, turn_id)
+    if not started:
+        debug.log("turn start not in the transcript window")
+    denials = find_auto_review_denials(records, turn_id)
+    timing.mark("auto_review_denials", len(denials))
+    return denials
+
+
+def _remaining(total_seconds):
+    return total_seconds - (time.monotonic() - STARTED)
+
+
+def send_auto_review_denials(event, denials, api_key, key_scope, budget_seconds):
+    """POST the denials as one NomaAutoReviewDenials event; the response is never printed, so the
+    carrying hook's own stdout stays the only thing Codex reads."""
+    payload = {key: event[key] for key in DENIAL_CONTEXT_FIELDS if key in event}
+    payload.update(hook_event_name=AUTO_REVIEW_DENIALS_EVENT, source_hook_event_name=event.get("hook_event_name"),
+                   denials=denials, hook_version=HOOK_VERSION)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    debug.log("sending " + str(len(denials)) + " auto-review denial(s)")
+    discard = lambda response: None  # noqa: E731
+    if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
+        return transport.post(body, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="", on_response=discard,
+                              budget_seconds=budget_seconds)
+    return transport.post(body, api_key, NOMA_API_URL, HOOKS_PATH, on_response=discard,
+                          budget_seconds=budget_seconds)
+
+
 def main():
     api_key, key_scope = credentials.resolve_api_key(KEYCHAIN_SERVICE, NOMA_API_URL)
     if not api_key:
@@ -380,11 +643,20 @@ def main():
         return 0
 
     event["hook_version"] = HOOK_VERSION
+    hook_event_name = event.get("hook_event_name")
+
+    if hook_event_name in TRANSCRIPT_ONLY_EVENTS:
+        # The backend has no use for these events themselves, only for the denials of their turn.
+        denials = auto_review_denials(event)
+        if not denials:
+            return 0
+        budget = INTERRUPT_BUDGET_SECONDS if hook_event_name == "Interrupt" else transport.BUDGET_SECONDS
+        return send_auto_review_denials(enrich(event), denials, api_key, key_scope, _remaining(budget))
 
     if reports_skills(event):
         add_skill_fingerprints(event)
 
-    if event.get("hook_event_name") == "UserPromptSubmit":
+    if hook_event_name == "UserPromptSubmit":
         # Prompt only: resolving it parses the Codex config, and the backend keeps it for
         # the session's other events.
         engine.add_llm_base_url(event, lambda: llm_base_url(event))
@@ -395,8 +667,14 @@ def main():
     with timing.span("serialize"):
         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
     if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
-        return transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="")
-    return transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH)
+        rc = transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="")
+    else:
+        rc = transport.post(payload, api_key, NOMA_API_URL, HOOKS_PATH)
+    if hook_event_name == "Stop":
+        denials = auto_review_denials(event)
+        if denials:
+            send_auto_review_denials(event, denials, api_key, key_scope, _remaining(transport.BUDGET_SECONDS))
+    return rc
 
 
 if __name__ == "__main__":
