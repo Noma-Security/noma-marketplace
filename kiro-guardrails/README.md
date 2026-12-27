@@ -66,6 +66,7 @@ Supported surfaces: Kiro CLI with the V3 agent engine and Kiro IDE 1.x. The V2 C
 | `NOMA_API_KEY` | — | Ingestion key; see Credential for the fallbacks |
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint; events are posted to `<url>/kiro/v1/hooks` |
 | `NOMA_DRYRUN` | — | Print the payload instead of sending it |
+| `NOMA_SCAN_DRY_RUN` | — | `1` or `true` sends every event as a dry run: Noma evaluates it and still answers allow or block, but does not record it. A managed install reads it only from its `config.json` |
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/kiro-guardrails-debug.log` |
 | `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 

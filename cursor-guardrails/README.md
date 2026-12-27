@@ -32,6 +32,7 @@ ASK verdicts on shell commands and MCP tool calls are answered with Cursor's `pe
 | `NOMA_API_KEY` | — | API key; falls back to the per-endpoint token left by the Noma MDM discovery script, then the MDM ingestion certificate, then the OS credential store (service `noma-guardrails`: macOS Keychain, Linux libsecret, Windows Credential Manager) |
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint; events POST to `<url>/cursor/v1/hooks` with an API key, or `<url>/cursor/v2/hooks` with the MDM ingestion certificate |
 | `NOMA_DRYRUN` | — | print the payload instead of sending (testing) |
+| `NOMA_SCAN_DRY_RUN` | — | `1` or `true` sends every event as a dry run: Noma evaluates it and still answers allow or block, but does not record it. A managed install reads it only from its `config.json` |
 | `NOMA_DEBUG` | — | trace to `~/.noma/cursor-guardrails-debug.log` (diagnostics only, never secrets) |
 | `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 

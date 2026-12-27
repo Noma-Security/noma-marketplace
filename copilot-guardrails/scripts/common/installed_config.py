@@ -16,7 +16,7 @@ the process wins, so the file is a default; a blank one counts as unset, matchin
 hooks' ``os.environ.get(...) or default`` fallbacks. CONFIG_WINS names in a trusted file
 are the exception: it overrides the process for them, because an agent's project settings
 (a repo's .claude/settings.json "env") reach the hook process and must not redirect hook
-traffic, swap the key or stop the sending. On a managed install (the hook runs from a
+traffic, swap the key, stop the sending or keep the events unrecorded. On a managed install (the hook runs from a
 <noma>/guardrails dir) env_value() also ignores a CONFIG_WINS name the trusted file did not set;
 a standalone plugin install keeps honoring it. Trusted means the admin-owned machine file, or
 the file next to the running hook
@@ -36,7 +36,7 @@ from . import debug, engine, timing
 
 CONFIG_FILENAME = "config.json"
 MAX_CONFIG_BYTES = 64 * 1024
-CONFIG_WINS = ("NOMA_API_URL", "NOMA_API_KEY", "NOMA_DRYRUN")
+CONFIG_WINS = ("NOMA_API_URL", "NOMA_API_KEY", "NOMA_DRYRUN", "NOMA_SCAN_DRY_RUN")
 _WIN_LOCAL_SYSTEM_SID = 22  # WELL_KNOWN_SID_TYPE WinLocalSystemSid
 _WIN_BUILTIN_ADMINISTRATORS_SID = 26  # WinBuiltinAdministratorsSid
 _configured = {}

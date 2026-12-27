@@ -22,6 +22,8 @@ BUDGET_SECONDS = MAX_ATTEMPTS * TIMEOUT_SECONDS
 MIN_ATTEMPT_SECONDS = 1
 DEFAULT_API_URL = "https://api.noma.security"
 NOMA_DOMAIN = "noma.security"
+SCAN_DRY_RUN_ENV = "NOMA_SCAN_DRY_RUN"
+SCAN_DRY_RUN_HEADER = "x-noma-dry-run"
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _HOST = re.compile(r"[a-z0-9.-]+")
 _HOOKS_PATH = re.compile(r"(/[A-Za-z0-9._~-]*)+")
@@ -54,6 +56,13 @@ def api_url():
         return url
     debug.log("NOMA_API_URL ignored: not an allowed host; using " + DEFAULT_API_URL)
     return DEFAULT_API_URL
+
+
+def _scan_dry_run():
+    """True when NOMA_SCAN_DRY_RUN is on: Noma evaluates and answers the event but records nothing.
+    Unlike NOMA_DRYRUN, the event is still sent."""
+    value = installed_config.env_value(SCAN_DRY_RUN_ENV)[0]
+    return (value or "").strip().lower() in ("1", "true")
 
 
 def _json_object_or_empty(body):
@@ -95,6 +104,9 @@ def post(payload_str, api_key, api_url, hooks_path, scheme="Bearer", on_response
 
     headers = {"Content-Type": "application/json",
                "x-noma-key": (scheme + " " + api_key) if scheme else api_key}
+    if _scan_dry_run():
+        headers[SCAN_DRY_RUN_HEADER] = "true"
+        debug.log("scan dry run: the event is evaluated but not recorded")
     fallback = http_senders.UrllibSender()
     with timing.span("sender_lookup"):
         first = http_senders.native_sender() or fallback
