@@ -42,5 +42,7 @@ The same `hooks/hooks.json` also works unchanged as a repository's `.github/hook
 - Set `NOMA_API_KEY` before enabling the plugin. With it unset or invalid the gateway answers `401`, and
   Copilot denies every tool call, because a `preToolUse` hook that gets a non-2xx or no answer fails closed.
   The same happens when the Noma endpoint is unreachable. Errors inside AI-DR are answered with allow.
+- Copilot's HTTP hook body carries no model or LLM base URL, so these hooks report neither; the
+  `copilot-guardrails` command hooks read them from the session log.
 - A repository's `"disableAllHooks": true` in `.github/copilot/settings.json` turns these hooks off; only
   hooks installed in `/etc/github-copilot/policy.d` by MDM are immune to it.

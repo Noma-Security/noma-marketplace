@@ -74,6 +74,16 @@ $key = Read-Host "Noma API key"
 cmdkey /generic:noma-guardrails /user:$env:USERNAME /pass:$key
 ```
 
+## Model and LLM base URL
+
+Copilot's hook input names no model or endpoint, so every event reads them from the session's log, `~/.copilot/session-state/<sessionId>/events.jsonl` (under `$COPILOT_HOME` when set; with `XDG_CONFIG_HOME` set, `$XDG_CONFIG_HOME/.copilot` is tried first). Only the main agent's model, model-selection and usage records are read, never message content. `model` is the newest model the main agent recorded in the last 1 MiB of the log (Auto can switch models within a prompt, so every event reads it); before any model is recorded it is the session's selected model; while Auto has not recorded the model it chose, `model` is sent empty, so Noma does not carry an earlier model over. When the last 1 MiB holds no model record, as after a large tool output, the event is sent without one and Noma uses the newest model the session reported. A selection older than the last 1 MiB counts only while the model in the last 1 MiB is that selection's model, since a later switch can sit between the two. `llm_base_url` is resolved as follows:
+
+- A model saved in `providers.json` (added with `/model`, selected as `<provider>/<model>`): the `baseUrl` of that provider in `$COPILOT_PROVIDERS_CONFIG`, else `~/.copilot/providers.json` (empty when the provider sets none). A selection whose prefix names no saved provider is a GitHub model id and is sent whole. Only the host and port are sent (`gw.example.com:8443`): the scheme, credentials, path, query string and the scheme's default port are dropped.
+- A GitHub-hosted model (Copilot records GitHub's model routing on the session's selection and usage records): `default`.
+- Empty in every other case, as when the URL is unknown: for example when the provider is not in the providers file.
+
+VS Code's Copilot is not verified to write the session log, and tool events inside a subagent carry the subagent's id, so neither reports these fields.
+
 ## Enforcement behavior
 
 - In interactive sessions, `preToolUse` ASK opens Copilot's native confirmation prompt with the Noma violation evidence. Copilot owns the available approval choices; Noma does not record the selected choice.

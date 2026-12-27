@@ -94,16 +94,20 @@ def find_judge_denials(records):
 
 
 @timing.span("builtin_monitor")
-def judge_denials(event):
-    """The judge denials of the turn this agentStop closes, read from its events.jsonl. agentStop fires
-    for the main agent only; one that names a sub-agent is skipped, so a turn is never sent twice."""
+def judge_denials(event, raw=None):
+    """The judge denials of the turn this agentStop closes, read from its events.jsonl (raw: its tail, when
+    already read; a turn it does not end yet is read again). agentStop fires for the main agent only; one that
+    names a sub-agent is skipped, so a turn is never sent twice."""
     path = event.get("transcriptPath")
     if not isinstance(path, str) or path == "" or any(event.get(key) for key in SUBAGENT_FIELDS):
         return []
     deadline = time.monotonic() + TURN_END_WAIT_SECONDS
     while True:
         try:
-            records, complete = _turn_records(copilot_transcript.transcript_tail(path), event.get("timestamp"))
+            if raw is None:
+                raw = copilot_transcript.transcript_tail(path)
+            records, complete = _turn_records(raw, event.get("timestamp"))
+            raw = None
         except Exception as e:
             debug.exc("transcript read " + str(path), e)
             return []

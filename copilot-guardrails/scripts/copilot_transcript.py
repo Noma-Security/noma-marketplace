@@ -8,11 +8,12 @@ TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 
 
 @timing.span("transcript_tail")
-def transcript_tail(transcript_path):
-    """Whole JSONL records from the end of the file, at most TRANSCRIPT_TAIL_BYTES.
+def transcript_tail(transcript_path, limit=None):
+    """Whole JSONL records from the end of the file, at most limit bytes (TRANSCRIPT_TAIL_BYTES by default).
     One byte before the window is read to tell a record boundary from a cut record."""
+    limit = TRANSCRIPT_TAIL_BYTES if limit is None else limit
     size = os.path.getsize(transcript_path)
-    start = max(size - TRANSCRIPT_TAIL_BYTES - 1, 0)
+    start = max(size - limit - 1, 0)
     with open(transcript_path, "rb") as f:
         f.seek(start)
         raw = f.read()
