@@ -44,7 +44,7 @@ Supported surfaces: the GitHub Copilot CLI, and Copilot chat in VS Code 1.134 or
 | `NOMA_API_KEY` | — | API key; falls back to the per-endpoint token left by the Noma MDM discovery script, then the MDM ingestion certificate, then the OS credential store under `noma-guardrails` |
 | `NOMA_API_URL` | `https://api.noma.security` | Noma endpoint; events are posted to `<url>/github-copilot/v1/hooks` |
 | `NOMA_DRYRUN` | — | Print the payload instead of sending it |
-| `NOMA_SCAN_DRY_RUN` | — | `1` or `true` sends every event as a dry run: Noma evaluates it and still answers allow or block, but does not record it. A managed install reads it only from its `config.json` |
+| `NOMA_SCAN_DRY_RUN` | — | `1` or `true` sends every event as a dry run: Noma evaluates it and still answers allow or block, but keeps it out of sessions, metrics and alerts. Noma stores the event for analysis, marked as a dry run. A managed install reads it only from its `config.json` |
 | `NOMA_DEBUG` | — | Write diagnostics to `~/.noma/copilot-guardrails-debug.log` |
 | `NOMA_HOOK_TIMINGS` | — | `0` stops the `x-noma-hook-timings` request header: millisecond timings of the hook's local steps before the POST (names and numbers only, no event content) |
 
