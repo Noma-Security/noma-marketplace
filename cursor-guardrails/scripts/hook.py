@@ -43,7 +43,7 @@ timing.start(STARTED)
 # one stored key serves both.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .cursor-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "1.8.1"
+HOOK_VERSION = "1.9.0"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/cursor/v1/hooks"
 HOOKS_PATH_V2 = "/cursor/v2/hooks"
@@ -108,13 +108,13 @@ def _remaining(total_seconds):
     return total_seconds - (time.monotonic() - STARTED)
 
 
-def send_auto_review_blocks(body, api_key, key_scope):
+def send_auto_review_blocks(body, api_key, key_scope, on_sent=None):
     """POST the blocks as one nomaBuiltinMonitorDenials event; the response is never printed, so
-    stop stays unanswered."""
+    stop stays unanswered. on_sent runs only when Noma answered."""
     denials = body["denials"]
     body = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
     debug.log("sending " + str(len(denials)) + " auto-review block(s)")
-    discard = lambda response: None  # noqa: E731
+    discard = lambda response: on_sent() if on_sent else None  # noqa: E731
     budget = _remaining(transport.BUDGET_SECONDS)
     if key_scope == credentials.KeyScope.DATA_COLLECTOR_KEY:
         return transport.post(body, api_key, NOMA_API_URL, HOOKS_PATH_V2, scheme="", on_response=discard,
@@ -123,17 +123,26 @@ def send_auto_review_blocks(body, api_key, key_scope):
 
 
 def handle_stop(event, api_key, key_scope):
-    """The backend has no use for stop itself, only for the Auto-review blocks of its turn. Only the
-    desktop app has Auto-review logs; cursor-agent's stop sends nothing."""
-    if is_cursor_cli(event):
+    """The backend has no use for stop or sessionEnd themselves, only for the Auto-review blocks they close: the
+    desktop app's turn at stop, cursor-agent's current turn at both unless its stop already sent it. The desktop's
+    sessionEnd sends nothing."""
+    cli = is_cursor_cli(event)
+    if not cli and event.get("hook_event_name") != "stop":
         return 0
     # Imported here so every other event skips its load time.
     import cursor_builtin_monitor
     home = os.environ.get("HOME") or os.path.expanduser("~")
-    denials = cursor_builtin_monitor.auto_review_blocks(event, home)
+    on_sent = None
+    if cli:
+        import cursor_cli_builtin_monitor
+        denials = cursor_cli_builtin_monitor.auto_review_blocks(event, home)
+        on_sent = cursor_cli_builtin_monitor.mark_stop_reported
+    else:
+        denials = cursor_builtin_monitor.auto_review_blocks(event, home)
     if not denials:
         return 0
-    return send_auto_review_blocks(cursor_builtin_monitor.denials_request(enrich(event), denials), api_key, key_scope)
+    return send_auto_review_blocks(cursor_builtin_monitor.denials_request(enrich(event), denials), api_key, key_scope,
+                                   on_sent=on_sent)
 
 
 def llm_base_url(event):
@@ -255,7 +264,8 @@ def main():
         debug.exc("stdin JSON parse", e)
         event = None
 
-    if event is not None and event.get("hook_event_name") == "stop":
+    # Never forwarded: the broker accepts neither event.
+    if event is not None and event.get("hook_event_name") in ("stop", "sessionEnd"):
         return handle_stop(event, api_key, key_scope)
 
     if event is not None and reports_skills(event):

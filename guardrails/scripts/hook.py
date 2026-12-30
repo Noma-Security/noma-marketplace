@@ -42,7 +42,7 @@ timing.start(STARTED)
 # agent-agnostic.
 KEYCHAIN_SERVICE = "noma-guardrails"
 # equals .version in .claude-plugin/plugin.json; CI enforces it
-HOOK_VERSION = "2.10.28"
+HOOK_VERSION = "2.10.29"
 timing.mark("hook_version", HOOK_VERSION)
 HOOKS_PATH = "/claude/v1/hooks"
 HOOKS_PATH_V2 = "/claude/v2/hooks"
@@ -459,6 +459,12 @@ def main():
     # Cursor runs Claude Code hooks alongside its own; Noma's Cursor hook reports its events.
     if event is not None and event.get("cursor_version"):
         debug.log("event " + str(event.get("hook_event_name")) + " from Cursor; skipped")
+        return 0
+    # Grok Build runs Claude Code plugins' hooks too; Noma's Grok hook reports its events. A Claude Code session that
+    # only inherited Grok's variables has another session id.
+    grok_session = os.environ.get("GROK_HOOK_EVENT") and os.environ.get("GROK_SESSION_ID")
+    if grok_session and event is not None and event.get("session_id") == grok_session:
+        debug.log("event " + str(event.get("hook_event_name")) + " from Grok Build; skipped")
         return 0
 
     wsl, local = None, event

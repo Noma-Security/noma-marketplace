@@ -144,6 +144,10 @@ def _shell_call(message):
     return tool.get("toolCallId"), command, params.get("cwd"), (extra if engine.is_object(extra) else {})
 
 
+def with_user_choice(reason, choice):
+    return (reason + " " if reason else "") + "(the user then chose: " + choice + ")"
+
+
 def classifier_blocks(turn, logged):
     """The turn's shell calls Auto-review blocked, as {tool_name, tool_input, reason, cwd}.
 
@@ -181,7 +185,7 @@ def classifier_blocks(turn, logged):
     for block in blocks[:MAX_DENIALS]:
         choice = block.pop("choice", None)
         if choice:
-            block["reason"] = (block["reason"] + " " if block["reason"] else "") + "(the user then chose: " + choice + ")"
+            block["reason"] = with_user_choice(block["reason"], choice)
         if not block["reason"]:
             del block["reason"]
         denials.append(block)
@@ -212,7 +216,7 @@ def auto_review_blocks(event, home):
 
 
 def denials_request(event, denials):
-    """The nomaBuiltinMonitorDenials request for a desktop-app stop's blocks."""
+    """The nomaBuiltinMonitorDenials request for the blocks a stop or sessionEnd read."""
     payload = {key: event[key] for key in DENIAL_CONTEXT_FIELDS if key in event}
     payload.update(hook_event_name=BUILTIN_MONITOR_DENIALS_EVENT, source_hook_event_name=event.get("hook_event_name"),
                    denials=denials)

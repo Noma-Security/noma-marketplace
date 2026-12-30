@@ -187,6 +187,11 @@ If none are configured, the hook silently sends nothing — by design it never i
 
 - **API Key Validation**: Check the Claude Code debug logs (found at the path shown during startup) for any `401 Unauthorized` or `403 Forbidden` errors related to Noma
 
+### Grok Build sessions are missing
+
+Grok Build runs Claude Code plugins' hooks, but this plugin sends nothing when Grok runs it, so a Grok session is
+never reported as Claude Code. Grok Build sessions are reported by the Grok Build hooks (`grok-guardrails`).
+
 ## Beta Status
 
 > **Note**: Claude Code Hooks is currently in **Beta** status. Beta status means Noma is actively researching, iterating, and developing this feature. Based on feedback, market innovation, and technical and commercial viability, Noma may decide to suspend further work on this feature. To gain early access to a beta feature initiative, contact your Noma Technical Account Manager.
