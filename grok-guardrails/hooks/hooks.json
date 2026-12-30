@@ -1,0 +1,60 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/noma/guardrails/grok/scripts/grok_hook.py || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/noma/guardrails/grok/scripts/grok_hook.py || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/noma/guardrails/grok/scripts/grok_hook.py || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/noma/guardrails/grok/scripts/grok_hook.py || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /usr/local/noma/guardrails/grok/scripts/grok_hook.py || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
